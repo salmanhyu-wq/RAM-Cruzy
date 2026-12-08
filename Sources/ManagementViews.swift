@@ -400,7 +400,7 @@ struct HubTraffic: Equatable {
                     ForEach(request.files) { file in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(file.title).font(.system(size: 14, weight: .medium))
-                            Text(ModelFileTransfer.destination(for: file, to: request.provider, category: options.category).path)
+                            Text(ModelFileTransfer.destination(for: file, to: request.provider, category: options.category)?.path ?? tr("저장 경로를 확인할 수 없어요."))
                                 .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
                         }
                     }

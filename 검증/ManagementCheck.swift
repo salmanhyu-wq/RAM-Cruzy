@@ -33,6 +33,7 @@ import SwiftUI
         let rescanned = await ModelDriveScanner.scan([source], knownFiles: cachedPackage) { _ in }
         precondition(rescanned.files.count == 4 && rescanned.files.contains { $0.url.lastPathComponent == "new-sibling.gguf" })
         guard let weight = ModelFile.inspect(ggufURL), let adapter = ModelFile.inspect(loraURL) else { fatalError("모델 인식 실패") }
+        precondition(ModelFileTransfer.destination(for: weight, to: .lmStudio) != nil)
         precondition(adapter.compatibility(with: .lmStudio) != nil && adapter.compatibility(with: .comfy) == nil)
         let sharedRoot = root.appendingPathComponent("shared")
         let paths = try ModelFileTransfer.add([weight], to: .lmStudio, mode: .link, root: sharedRoot)

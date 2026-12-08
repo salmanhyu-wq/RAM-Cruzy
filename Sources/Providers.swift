@@ -85,7 +85,7 @@ struct ServerReading: Identifiable {
     var transitioning = false
     var upstreamUnavailable = false
     var generationObserved = false
-    var confirmedGenerationIDs: [String]?
+    var generationReceipts: [GenerationReceipt]?
 }
 
 enum LocalError: LocalizedError {
@@ -246,12 +246,214 @@ enum HermesConversation {
     }
 }
 
+actor ComfyGenerationHistory {
+    private let http = LocalHTTP()
+    private var lastRead: (port: Int, time: ContinuousClock.Instant, receipts: [GenerationReceipt]?)?
+
+    func read(port: Int) async -> [GenerationReceipt]? {
+        let now = ContinuousClock.now
+        if let lastRead, lastRead.port == port, now - lastRead.time < .seconds(5) {
+            return lastRead.receipts
+        }
+        let history = await http.json(port, "/history?max_items=24")
+        let receipts = history?.compactMap { id, row in
+            (row as? [String: Any]).flatMap { Self.receipt(id: id, record: $0) }
+        }
+        lastRead = (port, now, receipts)
+        return receipts
+    }
+
+    static func receipt(id: String, record: [String: Any]) -> GenerationReceipt? {
+        guard let promptID = UUID(uuidString: id),
+              let prompt = record["prompt"] as? [Any], prompt.count >= 5, prompt[1] as? String == id,
+              let nodes = prompt[2] as? [String: [String: Any]],
+              let exported = prompt[4] as? [String],
+              let outputs = record["outputs"] as? [String: [String: Any]] else { return nil }
+
+        let status = record.object("status")
+        guard status.text("status_str") == "success", status["completed"] as? Bool == true,
+              let messages = status["messages"] as? [[Any]] else { return nil }
+        var started: Double?
+        var finished: Double?
+        var cached: Set<String>?
+        for event in messages {
+            guard event.count == 2, let name = event[0] as? String, let payload = event[1] as? [String: Any],
+                  payload.text("prompt_id") == id else { continue }
+            switch name {
+            case "execution_error", "execution_interrupted": return nil
+            case "execution_start": started = (payload["timestamp"] as? NSNumber)?.doubleValue
+            case "execution_success": finished = (payload["timestamp"] as? NSNumber)?.doubleValue
+            case "execution_cached":
+                if let hits = payload["nodes"] as? [String] { cached = Set(hits) }
+            default: break
+            }
+        }
+        guard let started, let finished, started.isFinite, finished.isFinite, finished >= started, let cached else { return nil }
+
+        var kind: AIWorkKind?
+        for outputID in exported where !cached.contains(outputID) {
+            guard let output = outputs[outputID], let node = nodes[outputID], let outputClass = node.text("class_type"),
+                  let (media, socket, extensions) = writers[outputClass] else { continue }
+            let files = output.values.compactMap { $0 as? [[String: Any]] }
+            guard files.joined().contains(where: { artifact in
+                guard artifact.text("type") == "output", let filename = artifact.text("filename") else { return false }
+                return extensions.contains((filename as NSString).pathExtension.lowercased())
+            }) else { continue }
+            guard hasFreshSampler(from: inputNode(node, socket), nodes: nodes, cached: cached) else { continue }
+            if media == .video { kind = .video; break }
+            kind = .image
+        }
+        guard let kind else { return nil }
+        let seconds = min(3600, max(0, (finished - started) / 1000))
+        return GenerationReceipt(id: "comfy:" + promptID.uuidString.lowercased(),
+                                 finished: Date(timeIntervalSince1970: finished / 1000),
+                                 seconds: seconds, kind: kind)
+    }
+
+    private static let writers: [String: (AIWorkKind, String, Set<String>)] = [
+        "SaveImage": (.image, "images", ["png", "jpg", "jpeg", "webp"]),
+        "SaveVideo": (.video, "video", ["mp4", "webm", "mov", "mkv"]),
+        "VHS_VideoCombine": (.video, "images", ["mp4", "webm", "mov", "mkv", "gif", "webp"]),
+        "SaveAnimatedWEBP": (.video, "images", ["webp"]),
+        "SaveAnimatedPNG": (.video, "images", ["png"])
+    ]
+    // These sockets carry the actual saved media through nodes that always read them.
+    private static let mediaInputs = [
+        "VAEDecode": "samples", "VAEDecodeTiled": "samples", "WanVideoDecode": "samples",
+        "CreateVideo": "images", "ImageScale": "image", "ImageScaleBy": "image", "ImageCrop": "image"
+    ]
+
+    private static func inputNode(_ node: [String: Any], _ socket: String) -> String? {
+        guard let connection = node.object("inputs")[socket] as? [Any], connection.count == 2,
+              let id = connection[0] as? String, connection[1] is Int else { return nil }
+        return id
+    }
+
+    private static func hasFreshSampler(from start: String?, nodes: [String: [String: Any]], cached: Set<String>) -> Bool {
+        var current = start
+        var visited = Set<String>()
+        while let id = current, visited.insert(id).inserted, !cached.contains(id),
+              let node = nodes[id], let type = node.text("class_type") {
+            let inputs = node.object("inputs")
+            switch type {
+            case "KSampler":
+                return (inputs.int("steps") ?? 0) > 0 && ((inputs["denoise"] as? NSNumber)?.doubleValue ?? 0) > 0
+            case "KSamplerAdvanced":
+                let steps = inputs.int("steps") ?? 0
+                let start = inputs.int("start_at_step") ?? 0
+                let end = inputs.int("end_at_step") ?? steps
+                return start >= 0 && min(steps, end) > start
+            case "SamplerCustom", "SamplerCustomAdvanced":
+                return true
+            case "WanVideoSampler":
+                return (inputs.int("steps") ?? 0) > 0
+            default:
+                current = mediaInputs[type].flatMap { inputNode(node, $0) }
+            }
+        }
+        return false
+    }
+}
+
+struct ComfyCacheTracker: Sendable {
+    static let minimumInitialReclaimableBytes: UInt64 = 1_073_741_824
+    static let regrowthThresholdBytes: UInt64 = 512 * 1_048_576
+
+    private var port: Int?
+    private var pid: Int32?
+    private var reclaimed = false
+    private var sawActivity = false
+    private var cleanBaselineBytes: UInt64?
+    private var lastBytes: UInt64?
+
+    private mutating func reset(port: Int?, pid: Int32?) {
+        self.port = port
+        self.pid = pid
+        reclaimed = false
+        sawActivity = false
+        cleanBaselineBytes = nil
+        lastBytes = nil
+    }
+
+    mutating func observe(port: Int, activity: Activity, pid: Int32? = nil, bytes: UInt64? = nil) -> Bool {
+        if activity == .offline {
+            reset(port: nil, pid: nil)
+            return false
+        }
+        if let trackedPort = self.port, trackedPort != port {
+            reset(port: port, pid: pid)
+        } else if let trackedPID = self.pid, let pid, trackedPID != pid {
+            reset(port: port, pid: pid)
+        } else {
+            self.port = port
+            if let pid { self.pid = pid }
+        }
+        if let bytes { lastBytes = bytes }
+        let measuredBytes = bytes ?? lastBytes
+        if activity == .working || activity == .queued {
+            sawActivity = true
+            reclaimed = false
+            cleanBaselineBytes = nil
+            return false
+        }
+        guard activity == .idle else { return false }
+        if reclaimed {
+            if let currentBytes = measuredBytes {
+                if let baseline = cleanBaselineBytes {
+                    if currentBytes < baseline {
+                        cleanBaselineBytes = currentBytes
+                    } else if currentBytes - baseline >= Self.regrowthThresholdBytes {
+                        reclaimed = false
+                        sawActivity = true
+                        cleanBaselineBytes = nil
+                        return true
+                    }
+                } else {
+                    cleanBaselineBytes = currentBytes
+                }
+            }
+            return false
+        }
+        if sawActivity { return true }
+        if let currentBytes = measuredBytes {
+            return currentBytes >= Self.minimumInitialReclaimableBytes
+        }
+        return true
+    }
+
+    mutating func markReclaimed(port: Int) {
+        if let trackedPort = self.port, trackedPort != port {
+            reset(port: port, pid: nil)
+        } else {
+            self.port = port
+        }
+        reclaimed = true
+        sawActivity = false
+        cleanBaselineBytes = nil
+        lastBytes = nil
+    }
+}
+
+actor ComfyCacheState {
+    private var tracker = ComfyCacheTracker()
+
+    func observe(port: Int, activity: Activity, pid: Int32? = nil, bytes: UInt64? = nil) -> Bool {
+        tracker.observe(port: port, activity: activity, pid: pid, bytes: bytes)
+    }
+
+    func markReclaimed(port: Int) {
+        tracker.markReclaimed(port: port)
+    }
+}
+
 struct Providers: Sendable {
     let http = LocalHTTP()
+    private let comfyHistory = ComfyGenerationHistory()
+    private let comfyCache = ComfyCacheState()
 
-    func readings() async -> [ServerReading] {
+    func readings(includeUsageHistory: Bool = true) async -> [ServerReading] {
         await withTaskGroup(of: ServerReading.self) { group in
-            for provider in Provider.allCases { group.addTask { await read(provider) } }
+            for provider in Provider.allCases { group.addTask { await read(provider, includeUsageHistory: includeUsageHistory) } }
             var readings: [ServerReading] = []
             for await item in group { readings.append(item) }
             if readings.contains(where: { $0.id == .comfy && [.working, .queued].contains($0.activity) }),
@@ -267,7 +469,7 @@ struct Providers: Sendable {
         }
     }
 
-    func read(_ provider: Provider, port: Int? = nil) async -> ServerReading {
+    func read(_ provider: Provider, port: Int? = nil, includeUsageHistory: Bool = true) async -> ServerReading {
         let port = port ?? provider.port
         let offline = ServerReading(id: provider, detail: tr("이 Mac의 포트 \(port)"), activity: .offline)
         switch provider {
@@ -275,25 +477,36 @@ struct Providers: Sendable {
         case .mlxServe: return await mlxServe(port) ?? offline
         case .lmStudio: return await lmStudio(port) ?? offline
         case .mlxStudio: return await mlxStudio(port) ?? offline
-        case .comfy: return await comfy(port) ?? offline
+        case .comfy:
+            if let reading = await comfy(port, includeUsageHistory: includeUsageHistory) { return reading }
+            _ = await comfyCache.observe(port: port, activity: .offline)
+            return offline
         }
+    }
+
+    func syncComfyCache(port: Int, activity: Activity, pid: Int32?, bytes: UInt64?) async -> Bool {
+        await comfyCache.observe(port: port, activity: activity, pid: pid, bytes: bytes)
     }
 
     private func splash(_ port: Int) async -> ServerReading? {
         async let statusData = http.json(port, "/status")
         async let gateData = http.json(port, "/gate")
         let gate = await gateData ?? [:]
+        let receipts = (gate["generation_receipts"] as? [[String: Any]])?.compactMap(GenerationReceipt.init)
         let transitioning = gate["splash_transition"] as? Bool == true
         let problem = gate.text("splash_problem").map { _ in tr("모델 전환에 실패했어요.") }
         if transitioning {
-            return ServerReading(id: .splash, detail: tr("서버를 전환하고 있어요."), activity: .loading, transitioning: true)
+            return ServerReading(id: .splash, detail: tr("서버를 전환하고 있어요."), activity: .loading, transitioning: true,
+                                 generationReceipts: receipts)
         }
         guard let status = await statusData else {
-            guard gate["cache_sleep"] as? Bool == true else { return nil }
-            return ServerReading(id: .splash, detail: tr("모델 서버에 연결할 수 없어요."), activity: .offline, problem: problem, upstreamUnavailable: true)
+            guard gate["cache_sleep"] as? Bool == true || receipts != nil else { return nil }
+            return ServerReading(id: .splash, detail: tr("모델 서버에 연결할 수 없어요."), activity: .offline,
+                                 problem: problem, upstreamUnavailable: true, generationReceipts: receipts)
         }
         if status["empty"] as? Bool == true {
-            return ServerReading(id: .splash, detail: tr("켜짐 · 올라간 모델 없음"), activity: .empty, bytes: 0, gpuModels: [])
+            return ServerReading(id: .splash, detail: tr("켜짐 · 올라간 모델 없음"), activity: .empty,
+                                 bytes: 0, gpuModels: [], generationReceipts: receipts)
         }
         guard let model = status.object("instance").text("model"),
               let instance = status.object("instance").text("id") else { return nil }
@@ -378,13 +591,10 @@ struct Providers: Sendable {
         let gpuModels = stale ? nil : resident.map { [GPUModelReading(id: model, title: model, resident: !$0)] }
         let generationObserved = !stale &&
             ["prefilling", "decoding"].contains { (scheduler.int($0) ?? 0) > 0 }
-        let confirmations = (gate["recent_jobs"] as? [[String: Any]])?.compactMap {
-            $0.text("state") == "finished" ? $0.text("id") : nil
-        }
         return ServerReading(id: .splash, detail: status["paused"] as? Bool == true ? tr("서버 꺼짐 · 수동으로 다시 켜기") : sleeping ? tr("캐시 비움 · 다음 요청에서 준비") : detail,
                              activity: activity, bytes: bytes, models: [visibleModel], jobs: jobs, recentJobs: Array(recent),
                              paused: status["paused"] as? Bool == true, gpuModels: gpuModels, problem: problem,
-                             generationObserved: generationObserved, confirmedGenerationIDs: confirmations)
+                             generationObserved: generationObserved, generationReceipts: receipts)
     }
 
     func splashJob(_ item: [String: Any], label: String, port: Int) -> WorkRow {
@@ -493,8 +703,9 @@ struct Providers: Sendable {
             activity: models.isEmpty ? .empty : .unknown, models: models)
     }
 
-    private func comfy(_ port: Int) async -> ServerReading? {
+    private func comfy(_ port: Int, includeUsageHistory: Bool) async -> ServerReading? {
         async let versionData = http.json(port, "/system_stats")
+        async let receipts = includeUsageHistory ? comfyHistory.read(port: port) : nil
         guard let data = await http.json(port, "/queue"), let running = data["queue_running"] as? [[Any]],
               let pending = data["queue_pending"] as? [[Any]] else { return nil }
         let system = await versionData?.object("system") ?? [:]
@@ -504,13 +715,15 @@ struct Providers: Sendable {
         let jobs = running.compactMap { comfyJob($0, running: true, stoppable: canInterrupt, port: port) } +
             pending.prefix(50).compactMap { comfyJob($0, running: false, stoppable: true, port: port) }
         let state: Activity = !running.isEmpty ? .working : !pending.isEmpty ? .queued : .idle
+        let canBulk = await comfyCache.observe(port: port, activity: state)
         let cacheID = "comfy-cache"
         let control = WorkRow(id: cacheID, title: tr("ComfyUI 모델과 캐시"),
             detail: tr("공식 API는 캐시에 남은 모델을 한꺼번에 내려요."), activity: state,
-            control: state == .idle ? .release(.comfy, cacheID, port) : nil, bulk: state == .idle)
+            control: state == .idle ? .release(.comfy, cacheID, port) : nil, bulk: canBulk)
         let entryPoint = version.isEmpty ? nil : (system["argv"] as? [String])?.first
         return ServerReading(id: .comfy, detail: tr("작업 \(running.count)개 · 대기 \(pending.count)개"),
-            activity: state, models: [control], jobs: jobs, comfyEntryPoint: entryPoint)
+            activity: state, models: [control], jobs: jobs, comfyEntryPoint: entryPoint,
+            generationReceipts: await receipts)
     }
 
     func comfyIsIdle(port: Int) async -> Bool {
@@ -570,7 +783,10 @@ struct Providers: Sendable {
             }
             guard await maySubmit() else { throw LocalError.changed }
             _ = try await http.data(port, path, body: body)
-            if provider == .comfy { return tr("캐시 회수 요청을 보냈어요.") }
+            if provider == .comfy {
+                await comfyCache.markReclaimed(port: port)
+                return tr("캐시 회수 요청을 보냈어요.")
+            }
             let verified = await read(provider, port: port)
             if verified.activity == .offline {
                 if requireEffect { throw LocalError.changed }

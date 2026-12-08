@@ -149,12 +149,15 @@ struct TelemetrySample {
 
 enum AutoRecovery {
     static let minimumInterval: TimeInterval = 120
+    static let minimumSwapOutDelta: UInt64 = 8 * 1_048_576
 
     static func shouldRun(enabled: Bool, previous: TelemetrySample?, current: TelemetrySample,
                           lastAttempt: Date?, hasTargets: Bool, busy: Bool) -> Bool {
         guard enabled, hasTargets, !busy, let previous else { return false }
         let elapsed = current.date.timeIntervalSince(previous.date)
-        guard elapsed > 0, elapsed <= 24, current.memory.swapOut > previous.memory.swapOut else { return false }
+        guard elapsed > 0, elapsed <= 24,
+              current.memory.swapOut > previous.memory.swapOut,
+              current.memory.swapOut - previous.memory.swapOut >= minimumSwapOutDelta else { return false }
         if let lastAttempt, current.date.timeIntervalSince(lastAttempt) < minimumInterval { return false }
         return true
     }
@@ -165,7 +168,7 @@ func absDifference(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
 }
 
 enum ProviderHistory {
-    static func importUsage(home: URL = ModelLibrary.home, now: Date = .now) -> [ModelUse] {
+    static func importUsage(home: URL = ModelLibrary.home, now: Date = .now, splashPort: Int = Provider.splash.port) -> [ModelUse] {
         let cutoff = History.cutoff(now: now)
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -189,6 +192,11 @@ enum ProviderHistory {
         let hermes = home.appendingPathComponent(".hermes")
         let profiles = (try? FileManager.default.contentsOfDirectory(at: hermes.appendingPathComponent("profiles"),
             includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+        let splashPorts = Set([8002, 8000, splashPort].filter { 1...65535 ~= $0 }).sorted()
+        let urlClauses = splashPorts.flatMap { port in
+            ["billing_base_url LIKE 'http://127.0.0.1:\(port)/%'",
+             "billing_base_url LIKE 'http://localhost:\(port)/%'"]
+        }.joined(separator: "\n                        OR ")
         var seen = Set<String>()
         for folder in [hermes] + profiles.prefix(100) {
             let db = folder.appendingPathComponent("state.db").resolvingSymlinksInPath()
@@ -198,9 +206,7 @@ enum ProviderHistory {
                 SELECT model, SUM(CASE WHEN first_seen >= \(timestamp) THEN api_call_count ELSE 0 END), MAX(last_seen)
                 FROM session_model_usage
                 WHERE last_seen >= \(timestamp) AND api_call_count > 0
-                    AND (billing_provider = 'splash' OR billing_base_url LIKE 'http://127.0.0.1:8002/%'
-                        OR billing_base_url LIKE 'http://localhost:8002/%'
-                        OR billing_base_url LIKE 'http://127.0.0.1:8000/%')
+                    AND (billing_provider = 'splash' OR \(urlClauses))
                 GROUP BY model LIMIT 4096
                 """) { statement in
                     guard let model = string(statement, 0), !model.isEmpty else { return }

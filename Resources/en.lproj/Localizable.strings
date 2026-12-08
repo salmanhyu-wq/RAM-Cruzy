@@ -645,3 +645,16 @@
 "관측 시간" = "Observed duration";
 "이 구간의 확인된 완료" = "Confirmed completions in this period";
 "누적 완료" = "Lifetime completions";
+
+"ComfyUI 캐시 비우기" = "Clear ComfyUI Cache";
+"ComfyUI에 모델과 캐시 비우기를 다시 요청해요. 진행 중인 작업이 없을 때만 실행돼요." = "Request ComfyUI to clear its models and cache again. Only runs when no jobs are active.";
+"단독 실행 중인 로컬 모델 서버" = "Standalone local model server";
+"로컬 모델 서버" = "Local model server";
+"로컬 모델 · %1$@" = "Local model · %1$@";
+"목록 합계 " = "List total ";
+" · 목록 밖 고정 램(추정) " = " · Unlisted wired RAM (est.) ";
+" · 그래프는 전체 사용 램 범위로 조정" = " · Chart scaled to total RAM in use";
+"측정한 항목별 사용량(스왑·압축 포함) · 그래프 합계와 다를 수 있어요" = "Measured usage by item (including swap & compressed) · May differ from the chart total";
+"저장 경로를 확인할 수 없어요." = "Could not determine the destination path.";
+"이 서버의 모델 저장 폴더를 확인할 수 없어요." = "Could not determine the model storage folder for this server.";
+"지표와 돈값은 생성 시간을 확인한 Splash·ComfyUI 완료 작업으로 계산해요." = "The gauge and device value use confirmed Splash and ComfyUI completions with verified generation time.";

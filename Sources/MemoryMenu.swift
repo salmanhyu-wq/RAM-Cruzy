@@ -20,11 +20,13 @@ enum AppIdentity {
     let model: DashboardModel
     private var status: NSStatusItem?
     private var menuPanel: MenuPanel?
+    private let menuPanelState = QuickPanelState()
     private var menuAnchor: NSRect?
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var quickWindow: NSPanel?
+    private let quickWindowState = QuickPanelState()
     private var window: NSWindow?
     private var polling: Task<Void, Never>?
     private var panelUpdates: AnyCancellable?
@@ -238,8 +240,15 @@ enum AppIdentity {
         NSApp.windowsMenu = windows
     }
 
-    private func makeQuickContent(close: @escaping () -> Void, resize: @escaping () -> Void) -> NSHostingController<CompactPanel> {
-        let compact = NSHostingController(rootView: CompactPanel(model: model, close: close, resize: resize,
+    private func resetPanelState(_ state: QuickPanelState) {
+        model.setQuickPrompt(old: state.pending?.id, new: nil)
+        state.pending = nil
+        state.servers = false
+        state.contentHeight = nil
+    }
+
+    private func makeQuickContent(state: QuickPanelState, close: @escaping () -> Void, resize: @escaping () -> Void) -> NSHostingController<CompactPanel> {
+        let compact = NSHostingController(rootView: CompactPanel(model: model, state: state, close: close, resize: resize,
             openSettings: { [weak self] in self?.showSettings() },
             openBoost: { [weak self] in self?.showBoost() }, open: { [weak self] in self?.showOverview() }))
         compact.sizingOptions = [.preferredContentSize]
@@ -273,7 +282,8 @@ enum AppIdentity {
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.hasShadow = true
         panel.dismiss = { [weak self] in self?.closeMenuPanel() }
-        let content = makeQuickContent(close: { [weak self] in self?.closeMenuPanel() },
+        resetPanelState(menuPanelState)
+        let content = makeQuickContent(state: menuPanelState, close: { [weak self] in self?.closeMenuPanel() },
                                        resize: { [weak self] in self?.sizeMenuPanel() })
         panel.contentViewController = content
         content.view.wantsLayer = true
@@ -346,8 +356,8 @@ enum AppIdentity {
             quickWindow = panel
         }
         if !panel.isVisible {
-            resetPrompt(in: panel.contentViewController)
-            panel.contentViewController = makeQuickContent(close: { [weak self] in
+            resetPanelState(quickWindowState)
+            panel.contentViewController = makeQuickContent(state: quickWindowState, close: { [weak self] in
                 self?.quickWindow?.close()
             }, resize: { [weak self] in
                 guard let self, let quickWindow = self.quickWindow else { return }

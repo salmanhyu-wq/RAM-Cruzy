@@ -201,7 +201,9 @@ extension MemoryReading {
         fitApps = preferences?.dictionary(forKey: "memoryFitApps") as? [String: String] ?? [:]
         autoRecoveryEnabled = preferences?.bool(forKey: "autoRecoveryEnabled") ?? false
         keepInMenuBar = preferences?.object(forKey: "keepInMenuBar") as? Bool ?? true
-        history = historyURL.map(History.load) ?? History()
+        var restored = historyURL.map(History.load) ?? History()
+        restored.usageStatistics?.resetUnverifiedTotals()
+        history = restored
         pressureWatcher.setEventHandler { [weak self] in
             guard let self else { return }
             let data = self.pressureWatcher.data
@@ -235,7 +237,10 @@ extension MemoryReading {
         let apps = Dictionary(NSWorkspace.shared.runningApplications.map {
             ($0.processIdentifier, AppProcess(name: $0.localizedName ?? tr("프로그램"), id: $0.bundleIdentifier))
         }, uniquingKeysWith: { first, _ in first })
-        memory = await Task.detached(priority: .utility) { MacMemory.snapshot(apps: apps) }.value
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        memory = await Task.detached(priority: .utility) {
+            MacMemory.snapshot(apps: apps, frontmostPID: frontmostPID)
+        }.value
         if let memory {
             if let level = memory.pressure, pressure != level { pressure = level }
             sampleMemoryTrend(memory)
@@ -260,21 +265,37 @@ extension MemoryReading {
         var current = await results
         var names: [Int32: String] = [:]
         let memoryByPID = Dictionary(uniqueKeysWithValues: (memory?.processes ?? []).map { ($0.id, $0) })
-        for index in current.indices where current[index].activity != .offline && current[index].id != .splash {
+        for index in current.indices where current[index].id != .splash {
             let provider = current[index].id
             let port = provider.port
+            if current[index].activity == .offline {
+                listenerCache.removeValue(forKey: provider)
+                if provider == .comfy {
+                    _ = await providers.syncComfyCache(port: port, activity: .offline, pid: nil, bytes: nil)
+                }
+                continue
+            }
             let now = Date()
             let cached = listenerCache[provider]
-            if cached?.port != port || cached.map({ now.timeIntervalSince($0.checked) > 20 }) == true {
+            let pidGone = cached?.pid.map { memoryByPID[$0] == nil } ?? false
+            if cached?.port != port || pidGone || cached.map({ now.timeIntervalSince($0.checked) > 20 }) == true {
                 let pid = await Task.detached(priority: .utility) { MacMemory.listeningProcess(port: port) }.value
                 listenerCache[provider] = (port, pid, now)
             }
-            if let pid = listenerCache[provider]?.pid, let process = memoryByPID[pid] {
+            let pid = listenerCache[provider]?.pid
+            if let pid, let process = memoryByPID[pid] {
                 names[pid] = provider.title
                 if current[index].bytes == nil { current[index].bytes = process.bytes }
             }
+            if provider == .comfy {
+                let canBulk = await providers.syncComfyCache(port: port, activity: current[index].activity,
+                                                             pid: pid, bytes: current[index].bytes)
+                for modelIndex in current[index].models.indices where current[index].models[modelIndex].id == "comfy-cache" {
+                    current[index].models[modelIndex].bulk = canBulk
+                }
+            }
             if provider == .comfy, current[index].activity == .idle,
-               let pid = listenerCache[provider]?.pid, let entry = current[index].comfyEntryPoint {
+               let pid, let entry = current[index].comfyEntryPoint {
                 current[index].comfyProcess = await Task.detached(priority: .utility) {
                     ComfyProcess.find(port: port, pid: pid, entryPoint: entry)
                 }.value
@@ -346,6 +367,14 @@ extension MemoryReading {
         await refresh()
     }
 
+    func clearPortCaches(for providers: [Provider]) {
+        for provider in providers {
+            listenerCache.removeValue(forKey: provider)
+            controlProblems.removeValue(forKey: provider)
+            healthFailures.removeValue(forKey: provider)
+        }
+    }
+
     private func recordServerControlFailure(_ provider: Provider, error: Error) {
         guard provider.supportsEmptyReset else { return }
         if case LocalError.status(let code) = error, code < 500 { return }
@@ -356,8 +385,9 @@ extension MemoryReading {
 
     func sampleAIActivity(_ readings: [ServerReading], listenerPIDs: [Provider: Int32] = [:], at date: Date = .now) {
         aiActivity.append(readings, memory: memory, listenerPIDs: listenerPIDs, at: date)
-        if let sample = aiActivity.samples.last, sample.ram != nil {
+        if let sample = aiActivity.samples.last {
             var usage = history.usageStatistics ?? UsageHistory(began: date)
+            usage.resetUnverifiedTotals()
             usageRecorder.observe(sample, in: &usage)
             history.usageStatistics = usage
         }
@@ -788,6 +818,10 @@ extension MemoryReading {
     }
 
     private func makeRoom(id: String, provider: Provider, port: Int, model: String, reason: String) async {
+        defer {
+            runningAction = false
+            fitHandling = false
+        }
         let deadline = ContinuousClock.now + .seconds(22)
         let candidates = servers.filter { $0.id != provider && !$0.transitioning && serverProblems[$0.id] == nil }.flatMap { server in
             server.models.compactMap { row -> (Provider, Control, UInt64)? in
@@ -806,7 +840,14 @@ extension MemoryReading {
             let result = try? await providers.perform(action, bulk: true, requireEffect: true) { [weak self] in
                 await self?.fitReservation(id, from: source) == true
             }
-            if result != nil { reclaimed += 1 }
+            if result != nil {
+                reclaimed += 1
+                if source == .comfy, let comfyIndex = servers.firstIndex(where: { $0.id == .comfy }) {
+                    for modelIndex in servers[comfyIndex].models.indices where servers[comfyIndex].models[modelIndex].id == "comfy-cache" {
+                        servers[comfyIndex].models[modelIndex].bulk = false
+                    }
+                }
+            }
         }
         if reclaimed > 0 {
             try? await Task.sleep(for: .milliseconds(350))
@@ -844,8 +885,6 @@ extension MemoryReading {
         notice = tr("비집고 넣기 · ") + (changed ? details.joined(separator: " · ") :
             canRetry ? tr("서버에 작업을 보내요.") : tr("추가로 확보할 램을 찾지 못했어요."))
         await syncMemoryFit(result: ["id": id, "changed": changed])
-        runningAction = false
-        fitHandling = false
     }
 
     func armFitBoost() async {
@@ -943,11 +982,17 @@ extension MemoryReading {
             detail = tr("저장된 대화는 그대로예요. Splash는 잠시 쉬고, 다음 요청의 첫 답변은 늦어질 수 있어요. 대화나 영상 작업이 진행 중이면 기다려요.")
             button = tr("대화 캐시 내리기")
         case .release:
-            title = tr("‘\(row.title)’ 램에서 내리기")
-            detail = row.activity == .unknown ?
-                tr("이 모델이 사용 중인지 확인할 수 없어요. 진행 중인 작업이 없는지 확인한 뒤 내리세요.") :
-                tr("다음에 필요하면 다시 불러와요. 디스크에 저장한 모델은 그대로 있어요.")
-            button = tr("램에서 내리기")
+            if row.id == "comfy-cache" {
+                title = tr("ComfyUI 캐시 비우기")
+                detail = tr("ComfyUI에 모델과 캐시 비우기를 다시 요청해요. 진행 중인 작업이 없을 때만 실행돼요.")
+                button = tr("캐시 비우기")
+            } else {
+                title = tr("‘\(row.title)’ 램에서 내리기")
+                detail = row.activity == .unknown ?
+                    tr("이 모델이 사용 중인지 확인할 수 없어요. 진행 중인 작업이 없는지 확인한 뒤 내리세요.") :
+                    tr("다음에 필요하면 다시 불러와요. 디스크에 저장한 모델은 그대로 있어요.")
+                button = tr("램에서 내리기")
+            }
         case .cancelSplash, .cancelComfy:
             let focus = row.conversationTitle ?? row.title
             title = row.activity == .queued ? tr("‘\(focus)’ 대기 취소") : tr("‘\(focus)’ 작업을 중단할까요?")
@@ -1297,7 +1342,7 @@ private final class DashboardNavigation: ObservableObject {
 
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
-    @ObservedObject private var navigation = DashboardNavigation()
+    @StateObject private var navigation = DashboardNavigation()
     private var onlyIdle: Bool { navigation.onlyIdle }
 
     var body: some View {
@@ -1452,6 +1497,8 @@ struct Dashboard: View {
     private var overview: some View {
         let servers = onlyIdle ? model.servers.filter { $0.models.contains(where: \.canReleaseWhenIdle) } :
             model.occupied.filter(\.hasObservedRAM)
+        let standalone = onlyIdle ? [] : (model.aiActivity.samples.last?.standaloneModelRows ?? [])
+        let hasItems = !servers.isEmpty || !standalone.isEmpty
         return Group {
             memorySummary
             if model.boostRunning {
@@ -1462,19 +1509,19 @@ struct Dashboard: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(onlyIdle ? tr("비울 수 있는 항목") : tr("램을 쓰는 AI 서버"))
                     .font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                if !servers.isEmpty {
-                    Text(tr("\(onlyIdle ? model.bulkTargets.count : servers.count)개")).foregroundStyle(.secondary)
+                if hasItems {
+                    Text(tr("\(onlyIdle ? model.bulkTargets.count : servers.count + standalone.count)개")).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if onlyIdle || !model.bulkTargets.isEmpty {
                     Button(onlyIdle ? tr("모든 서버 보기") : tr("비울 수 있는 항목 \(model.bulkTargets.count)개 보기")) {
                         navigation.onlyIdle.toggle()
                     }.buttonStyle(.link)
-                } else if !servers.isEmpty {
+                } else if hasItems {
                     Text(tr("비울 수 있는 항목이 없어요")).foregroundStyle(.secondary)
                 }
             }
-            if servers.isEmpty {
+            if !hasItems {
                 if onlyIdle {
                     ContentUnavailableView(tr("비울 수 있는 항목이 없어요"), systemImage: "checkmark.circle")
                         .frame(minHeight: 140)
@@ -1497,9 +1544,36 @@ struct Dashboard: View {
                         if server.id != servers.first?.id { Divider() }
                         providerGroup(server)
                     }
+                    ForEach(standalone) { row in
+                        if !servers.isEmpty || row.id != standalone.first?.id { Divider() }
+                        standaloneServerRow(row)
+                    }
                 }.background(MonitorSurface())
             }
         }
+    }
+
+    private func standaloneServerRow(_ row: RAMProcessRow) -> some View {
+        let subtitle = row.detail ?? tr("단독 실행 중인 로컬 모델 서버")
+        return HStack(spacing: 10) {
+            Color.clear.frame(width: 11, height: 1).accessibilityHidden(true)
+            Image(systemName: "cpu")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(RAMCategory.models.color)
+                .frame(width: 28, height: 28)
+                .background(RAMCategory.models.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title).font(.system(size: 16, weight: .semibold))
+                Text(subtitle).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(2)
+                    .help(subtitle)
+            }
+            Spacer(minLength: 4)
+            badge(row.active ? .working : .idle)
+            Text(ram(row.bytes)).monospacedDigit().fontWeight(.semibold)
+                .frame(minWidth: 64, alignment: .trailing)
+                .accessibilityLabel(tr("서버 전체 램 \(ram(row.bytes))"))
+        }.padding(.horizontal, 13).padding(.vertical, 10)
     }
 
     private var memorySummary: some View {
@@ -1769,9 +1843,14 @@ struct Dashboard: View {
 
     private func savePorts() {
         guard !model.portText.isEmpty, !invalidPort else { return }
+        var updated: [Provider] = []
         for (provider, value) in model.portText {
-            if let port = Int(value) { UserDefaults.standard.set(port, forKey: "port." + provider.rawValue) }
+            if let port = Int(value) {
+                UserDefaults.standard.set(port, forKey: "port." + provider.rawValue)
+                updated.append(provider)
+            }
         }
+        model.clearPortCaches(for: updated)
         model.portText.removeAll()
         model.notice = tr("연결 설정을 저장했어요.")
         Task { await model.refresh() }

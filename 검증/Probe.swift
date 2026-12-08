@@ -37,7 +37,20 @@ import SwiftUI
             occupied: 1_030 * 1_048_576, delta: 6)
         precondition(!AutoRecovery.shouldRun(enabled: true, previous: after, current: readOnly,
             lastAttempt: nil, hasTargets: true, busy: false))
-        print("자동 회수: 첫 측정, 읽기만, 꺼짐, 현재 진행, 관찰 공백, 반복 제한에서 차단 확인")
+        let tinyWrite = sample(memory, writes: after.memory.swapOut + 64 * 1024, reads: 20 * 1_048_576,
+            occupied: 1_030 * 1_048_576, delta: 6)
+        precondition(!AutoRecovery.shouldRun(enabled: true, previous: after, current: tinyWrite,
+            lastAttempt: nil, hasTargets: true, busy: false))
+        let justBelowThreshold = sample(memory, writes: after.memory.swapOut + AutoRecovery.minimumSwapOutDelta - 1,
+            reads: 20 * 1_048_576, occupied: 1_030 * 1_048_576, delta: 6)
+        precondition(!AutoRecovery.shouldRun(enabled: true, previous: after, current: justBelowThreshold,
+            lastAttempt: nil, hasTargets: true, busy: false))
+        let atThreshold = sample(memory, writes: after.memory.swapOut + AutoRecovery.minimumSwapOutDelta,
+            reads: 20 * 1_048_576, occupied: 1_038 * 1_048_576, delta: 6)
+        precondition(AutoRecovery.shouldRun(enabled: true, previous: after, current: atThreshold,
+            lastAttempt: nil, hasTargets: true, busy: false))
+        print("자동 회수: 첫 측정, 읽기만, 미세 스왑(64KB/기준 미만), 기준 이상(8MB), 꺼짐, 현재 진행, 관찰 공백, 반복 제한 검증")
+        verifyComfyCacheTracker()
         var history = History()
         history.append(before, after: nil)
         history.append(after, after: before)
@@ -81,6 +94,42 @@ import SwiftUI
         assert(models.first(where: { $0.title == "Qwen-Test" })?.canTrash == true)
         assert(models.first(where: { $0.title == "linked.gguf" })?.canTrash == false)
         print("제작자 폴더·개별 모델 구분, 링크 보호 검증")
+    }
+
+    private static func verifyComfyCacheTracker() {
+        let mb: UInt64 = 1_048_576
+        var tracker = ComfyCacheTracker()
+        // Fresh launch with small baseline RAM (< 1 GiB) and no observed activity -> not bulk-reclaimable
+        precondition(!tracker.observe(port: 8188, activity: .idle, pid: 100, bytes: 400 * mb))
+        precondition(!tracker.observe(port: 8188, activity: .idle, pid: 100, bytes: 420 * mb))
+        // Pre-loaded model (>= 1 GiB) on fresh start -> bulk-reclaimable
+        var preloaded = ComfyCacheTracker()
+        precondition(preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 4_096 * mb))
+        // After /free succeeds, stays clean while RAM settles down and under small fluctuations
+        preloaded.markReclaimed(port: 8188)
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 2_048 * mb))
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 450 * mb))
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 480 * mb))
+        // Significant RAM regrowth (>= 512 MiB above lowest clean baseline) re-arms bulk
+        precondition(preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 962 * mb))
+        precondition(preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 962 * mb))
+        // High baseline (> 1 GiB) after /free still stays clean until >= 512 MiB growth
+        preloaded.markReclaimed(port: 8188)
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 1_300 * mb))
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 1_350 * mb))
+        // Observing working/queued work re-arms bulk once idle again
+        precondition(!preloaded.observe(port: 8188, activity: .working, pid: 100, bytes: 1_350 * mb))
+        precondition(preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 600 * mb))
+        preloaded.markReclaimed(port: 8188)
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 100, bytes: 600 * mb))
+        // Restart / PID change resets state cleanly
+        precondition(!preloaded.observe(port: 8188, activity: .idle, pid: 200, bytes: 400 * mb))
+        precondition(preloaded.observe(port: 8188, activity: .idle, pid: 300, bytes: 2_048 * mb))
+        // Offline resets state cleanly
+        preloaded.markReclaimed(port: 8188)
+        precondition(!preloaded.observe(port: 8188, activity: .offline))
+        precondition(preloaded.observe(port: 8188, activity: .idle, pid: 300, bytes: 2_048 * mb))
+        print("ComfyUI 캐시 추적: 기본 유휴 제외, 비움 후 재스팸 차단, 512MB 증가·작업·재시작 재활성화 검증")
     }
 
     private static let start = Date.now

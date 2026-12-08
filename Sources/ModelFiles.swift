@@ -298,8 +298,8 @@ enum ComfyModelFolder: String, CaseIterable, Identifiable {
 }
 
 enum ModelFileTransfer {
-    static func destination(for file: ModelFile, to provider: Provider, root override: URL? = nil, category: ComfyModelFolder = .automatic) -> URL {
-        let root = override ?? ModelLibrary.roots().first { $0.0 == provider }!.1
+    static func destination(for file: ModelFile, to provider: Provider, root override: URL? = nil, category: ComfyModelFolder = .automatic) -> URL? {
+        guard let root = override ?? ModelLibrary.roots().first(where: { $0.0 == provider })?.1 else { return nil }
         if provider == .comfy {
             let name = file.title.lowercased()
             let knownFolders: Set<String> = ["checkpoints", "diffusion_models", "unet", "vae", "text_encoders", "clip", "controlnet", "upscale_models", "audio_encoders"]
@@ -350,7 +350,9 @@ enum ModelFileTransfer {
         let plans = try files.map { file -> (ModelFile, URL) in
             if let reason = file.compatibility(with: provider) { throw ManagementError.message(reason) }
             guard let fresh = ModelFile.inspect(file.url), fresh.id == file.id, fresh.bytes == file.bytes else { throw ManagementError.message(tr("파일 상태가 바뀌었어요. 다시 찾아 주세요.")) }
-            let destination = destination(for: file, to: provider, root: root, category: category)
+            guard let destination = destination(for: file, to: provider, root: root, category: category) else {
+                throw ManagementError.message(tr("이 서버의 모델 저장 폴더를 확인할 수 없어요."))
+            }
             guard !manager.fileExists(atPath: destination.path), (try? manager.destinationOfSymbolicLink(atPath: destination.path)) == nil else {
                 throw ManagementError.message(tr("‘\(file.title)’과 같은 이름이 대상 서버에 있어요."))
             }

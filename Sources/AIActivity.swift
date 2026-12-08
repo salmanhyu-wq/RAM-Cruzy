@@ -32,6 +32,15 @@ enum AIWorkKind: String, CaseIterable, Identifiable {
         default: return .other
         }
     }
+    static func classifyStandalone(_ row: RAMProcessRow) -> Self {
+        switch ModelPurpose.guess(row.detail ?? row.title, default: .chat) {
+        case .chat: return .chat
+        case .image: return .image
+        case .video: return .video
+        case .music, .voice: return .audio
+        default: return .other
+        }
+    }
 }
 
 struct AIActivityWork: Identifiable {
@@ -83,6 +92,8 @@ struct RAMProcessRow: Identifiable {
     let title: String
     let iconPath: String?
     var bytes: UInt64
+    var detail: String? = nil
+    var active: Bool = false
 
     static func rows(_ processes: [ProcessMemory]) -> [Self] {
         var grouped: [String: Self] = [:]
@@ -92,9 +103,11 @@ struct RAMProcessRow: Identifiable {
             let title = process.isVirtualMachine ? tr("가상 머신") :
                 app.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent } ?? process.title
             if grouped[key] == nil {
-                grouped[key] = Self(id: key, title: title, iconPath: app, bytes: 0)
+                grouped[key] = Self(id: key, title: title, iconPath: app, bytes: 0, detail: process.modelHint)
+            } else if grouped[key]?.detail == nil, let hint = process.modelHint {
+                grouped[key]?.detail = hint
             }
-            grouped[key]?.bytes += process.bytes
+            grouped[key]?.bytes += process.effectiveBytes
         }
         return grouped.values.sorted {
             if $0.bytes != $1.bytes { return $0.bytes > $1.bytes }
@@ -104,7 +117,12 @@ struct RAMProcessRow: Identifiable {
 }
 
 extension ProcessMemory {
-    var ramListKey: String { ramAppPath ?? appID ?? "pid-\(id)" }
+    var ramListKey: String { isWebKitWorker ? "pid-\(id)" : ramAppPath ?? appID ?? "pid-\(id)" }
+
+    private var isWebKitWorker: Bool {
+        appID?.hasPrefix("com.apple.WebKit.") == true ||
+            executablePath?.contains("/XPCServices/com.apple.WebKit.") == true
+    }
 
     var ramAppPath: String? {
         guard let path = executablePath, let boundary = path.range(of: ".app/", options: .caseInsensitive) else { return nil }
@@ -117,12 +135,43 @@ extension ProcessMemory {
         return app.hasSuffix("/splash.app") || app.hasSuffix("/splash 한국어.app")
     }
 
+    var modelProvider: Provider? {
+        if isSplashProcess { return .splash }
+        switch appID {
+        case "ai.elementlabs.lmstudio": return .lmStudio
+        case "com.dalcu.mlx-core": return .mlxServe
+        case "com.todesktop.241012ess7yxs0e": return .comfy
+        default: break
+        }
+        let app = ramAppPath.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
+        switch app {
+        case "lm studio.app": return .lmStudio
+        case "mlx-serve.app": return .mlxServe
+        case "mlx studio.app", "mlx-studio.app": return .mlxStudio
+        case "comfyui.app", "comfy desktop.app": return .comfy
+        default: break
+        }
+        if let path = executablePath,
+           URL(fileURLWithPath: path).lastPathComponent.lowercased() == "llmster" {
+            return .lmStudio
+        }
+        return nil
+    }
+
+    var isStandaloneModelServer: Bool {
+        if appID == "com.electron.ollama" { return true }
+        guard let path = executablePath else { return false }
+        if ramAppPath.map({ URL(fileURLWithPath: $0).lastPathComponent.lowercased() }) == "ollama.app" { return true }
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        return ["ollama", "llama-server", "llama-cli", "llama-mtmd-cli", "mlx_lm.server", "mlx_lm_server"].contains(name)
+    }
+
     var isVirtualMachine: Bool {
         executablePath?.hasSuffix("/com.apple.Virtualization.VirtualMachine") == true
     }
 
     var isMacSystemProcess: Bool {
-        guard let path = executablePath, !isVirtualMachine else { return false }
+        guard let path = executablePath, !isVirtualMachine, !isWebKitWorker else { return false }
         return (path.hasPrefix("/System/") && !path.hasPrefix("/System/Applications/")) ||
             path.hasPrefix("/usr/libexec/") || path.hasPrefix("/usr/sbin/") || path.hasPrefix("/sbin/")
     }
@@ -137,16 +186,20 @@ struct RAMBreakdown {
     var used: UInt64 { system + apps + models }
     var available: UInt64 { total - used }
 
-    init(_ memory: MemoryReading, modelBytes: UInt64, observedAppBytes: UInt64,
-         activeSplashBytes: UInt64 = 0, idleWiredBaseline: UInt64? = nil) {
+    init(_ memory: MemoryReading, modelBytes: UInt64, observedAppBytes: UInt64, observedSystemBytes: UInt64 = 0,
+         activeModelWiredBytes: UInt64 = 0, idleWiredBaseline: UInt64? = nil) {
         total = memory.total
         let used = min(memory.used, total)
         let wired = min(memory.wired, used)
-        // Splash allocations can already be represented in wired memory, including during loading.
-        let remainingWired = wired - min(wired, activeSplashBytes)
-        let startupBaseline = remainingWired == 0 ? wired : 0
-        let minimumSystem = min(wired, idleWiredBaseline ?? startupBaseline)
-        system = max(remainingWired, minimumSystem)
+        // Splash and mmap-based local model engines (e.g. llama-server) can wire weights into GPU memory.
+        let remainingWired = wired - min(wired, activeModelWiredBytes)
+        let minimumSystem = min(wired, idleWiredBaseline ?? 0)
+        // Other engines and apps can own wired pages too. Only attribute additional
+        // wired memory to the OS within the space left by their measured footprints.
+        let afterModels = used - min(used, modelBytes)
+        let unclaimed = afterModels - min(afterModels, observedAppBytes)
+        let systemEstimate = min(unclaimed, max(remainingWired, minimumSystem))
+        system = max(min(observedSystemBytes, used), systemEstimate)
         let budget = used - system
         let modelEstimate = min(modelBytes, budget)
         // Process footprints can overlap the system counters, for example when
@@ -161,11 +214,50 @@ struct RAMBreakdown {
     }
 }
 
+private struct RAMAppActivity {
+    private struct ProcessSample {
+        let startedAt: UInt64
+        let cpuTime: TimeInterval
+        let busyAt: TimeInterval?
+    }
+
+    private var previous: [Int32: ProcessSample] = [:]
+    private var lastSampleAt: TimeInterval?
+
+    mutating func workingKeys(in reading: MemoryReading?, date: Date) -> Set<String> {
+        guard let reading else {
+            previous.removeAll()
+            lastSampleAt = nil
+            return []
+        }
+        let now = reading.uptime ?? date.timeIntervalSinceReferenceDate
+        let elapsed = lastSampleAt.map { now - $0 } ?? 0
+        var current: [Int32: ProcessSample] = [:]
+        var working: Set<String> = []
+        for process in reading.processes {
+            var busyAt: TimeInterval?
+            if elapsed > 0, elapsed <= 10, let last = previous[process.id],
+               last.startedAt == process.startedAt, process.cpuTime >= last.cpuTime {
+                let cpuSeconds = process.cpuTime - last.cpuTime
+                busyAt = cpuSeconds / elapsed >= 0.02 ? now : last.busyAt
+            }
+            if process.id == reading.frontmostPID || busyAt.map({ now - $0 < 5 }) == true {
+                working.insert(process.ramListKey)
+            }
+            current[process.id] = ProcessSample(startedAt: process.startedAt, cpuTime: process.cpuTime, busyAt: busyAt)
+        }
+        previous = current
+        lastSampleAt = now
+        return working
+    }
+}
+
 struct AIActivitySample {
     let date: Date
     let servers: [ServerReading]
     let work: [AIActivityWork]
     let measured: [ServerReading]
+    let standaloneModelRows: [RAMProcessRow]
     let appRows: [RAMProcessRow]
     let systemRows: [RAMProcessRow]
     let ram: RAMBreakdown?
@@ -173,50 +265,85 @@ struct AIActivitySample {
 
     init(date: Date, servers: [ServerReading], work: [AIActivityWork], memory: MemoryReading?,
          listenerPIDs: [Provider: Int32], additionalModelPIDs: Set<Int32>,
-         activeSplashBytes: UInt64, idleWiredBaseline: UInt64?) {
+         activeSplashBytes: UInt64, idleWiredBaseline: UInt64?, workingKeys: Set<String>) {
         self.date = date
         self.servers = servers
-        self.work = work
 
         let processes = memory?.processes ?? []
-        let splashProcesses = processes.filter(\.isSplashProcess)
-        let splashBytes = splashProcesses.reduce(0) { $0 + $1.bytes }
-        let sawSplashEngine = splashProcesses.contains { $0.executablePath?.hasSuffix("/splash") == true }
-        var readings: [ServerReading] = []
-        for var reading in servers {
-            if reading.id == .splash, splashBytes > 0 {
-                reading.bytes = sawSplashEngine ? splashBytes : max(splashBytes, reading.bytes ?? 0)
-            } else if reading.activity == .offline || (reading.id != .splash &&
-                      (reading.activity == .empty || reading.activity == .unloaded)) {
-                continue
-            }
-            if reading.hasObservedRAM, let size = reading.bytes, size > 0 { readings.append(reading) }
-        }
-        readings.sort {
+        let readings = servers.sorted {
             if $0.bytes != $1.bytes { return ($0.bytes ?? 0) > ($1.bytes ?? 0) }
             return $0.id.rawValue < $1.id.rawValue
         }
-        var providers = Set<Provider>()
-        var modelPIDs = additionalModelPIDs.union(splashProcesses.map(\.id))
-        measured = readings.filter { reading in
-            guard providers.insert(reading.id).inserted else { return false }
-            guard let pid = listenerPIDs[reading.id] else { return true }
-            return modelPIDs.insert(pid).inserted
+        var owners: [Int32: Provider] = Dictionary(uniqueKeysWithValues: processes.compactMap { process in
+            process.modelProvider.map { (process.id, $0) }
+        })
+        var serverReadings: [Provider: ServerReading] = [:]
+        for reading in readings where serverReadings[reading.id] == nil {
+            serverReadings[reading.id] = reading
+            guard reading.activity != .offline, let pid = listenerPIDs[reading.id], owners[pid] == nil else { continue }
+            owners[pid] = reading.id
         }
+        let footprints = Dictionary(grouping: processes.filter { owners[$0.id] != nil }, by: { owners[$0.id]! })
+        measured = Provider.allCases.compactMap { provider in
+            var reading = serverReadings[provider] ?? ServerReading(id: provider, detail: "", activity: .offline)
+            let local = footprints[provider] ?? []
+            let footprint = local.reduce(UInt64(0)) { $0 + $1.effectiveBytes }
+            let sharedListener = listenerPIDs[provider].flatMap { owners[$0] }.map { $0 != provider } ?? false
+            let missing = reading.activity == .offline ||
+                (provider != .splash && [.empty, .unloaded].contains(reading.activity))
+            let reported = sharedListener || missing ? 0 : (reading.bytes ?? 0)
+            let splashEngine = provider == .splash && local.contains { $0.executablePath?.hasSuffix("/splash") == true }
+            let bytes = splashEngine ? footprint : max(footprint, reported)
+            guard bytes > 0 else { return nil }
+            reading.bytes = bytes
+            return reading
+        }.sorted { ($0.bytes ?? 0) > ($1.bytes ?? 0) }
 
-        let models = measured.reduce(UInt64(0)) { sum, reading in
-            let (total, overflow) = sum.addingReportingOverflow(reading.bytes ?? 0)
+        let standalone = processes.filter {
+            owners[$0.id] == nil && ($0.isStandaloneModelServer || additionalModelPIDs.contains($0.id))
+        }
+        standaloneModelRows = RAMProcessRow.rows(standalone).map { row in
+            var row = row
+            row.active = workingKeys.contains(row.id)
+            return row
+        }
+        let standaloneWork = standaloneModelRows.filter(\.active).map { row in
+            AIActivityWork(id: "standalone:" + row.id,
+                           kind: AIWorkKind.classifyStandalone(row),
+                           title: row.detail.map { "\(row.title) · \($0)" } ?? row.title,
+                           activity: .working)
+        }
+        self.work = work + standaloneWork
+        let models = (measured.compactMap(\.bytes) + standaloneModelRows.map(\.bytes)).reduce(UInt64(0)) { sum, bytes in
+            let (total, overflow) = sum.addingReportingOverflow(bytes)
             return overflow ? UInt64.max : total
         }
-        let otherProcesses = processes.filter { !modelPIDs.contains($0.id) }
+        let standalonePIDs = Set(standalone.map(\.id))
+        let nonSplashMappedWired = processes
+            .filter { (owners[$0.id] != nil && owners[$0.id] != .splash) || standalonePIDs.contains($0.id) }
+            .reduce(UInt64(0)) { sum, process in
+                let (total, overflow) = sum.addingReportingOverflow(process.estimatedMappedWiredBytes)
+                return overflow ? UInt64.max : total
+            }
+        let splashMappedWired = (footprints[.splash] ?? []).reduce(UInt64(0)) { sum, process in
+            let (total, overflow) = sum.addingReportingOverflow(process.estimatedMappedWiredBytes)
+            return overflow ? UInt64.max : total
+        }
+        let activeModelWiredBytes: UInt64 = {
+            let splashWired = max(activeSplashBytes, splashMappedWired)
+            let (total, overflow) = splashWired.addingReportingOverflow(nonSplashMappedWired)
+            return overflow ? UInt64.max : total
+        }()
+        let otherProcesses = processes.filter { owners[$0.id] == nil && !standalonePIDs.contains($0.id) }
         let appProcesses = otherProcesses.filter { !$0.isMacSystemProcess }
         appRows = RAMProcessRow.rows(appProcesses)
         systemRows = RAMProcessRow.rows(otherProcesses.filter(\.isMacSystemProcess))
-        let appBytes = appProcesses.reduce(0) { $0 + $1.bytes }
-        bytes = measured.isEmpty ? nil : models
+        let systemBytes = systemRows.reduce(UInt64(0)) { $0 + $1.bytes }
+        let appBytes = appProcesses.reduce(0) { $0 + $1.effectiveBytes }
+        bytes = measured.isEmpty && standalone.isEmpty ? nil : models
         ram = memory.map {
-            RAMBreakdown($0, modelBytes: models, observedAppBytes: appBytes,
-                         activeSplashBytes: activeSplashBytes, idleWiredBaseline: idleWiredBaseline)
+            RAMBreakdown($0, modelBytes: models, observedAppBytes: appBytes, observedSystemBytes: systemBytes,
+                         activeModelWiredBytes: activeModelWiredBytes, idleWiredBaseline: idleWiredBaseline)
         }
     }
 }
@@ -232,6 +359,7 @@ struct AIActivityHistory {
     static let maximumGap: TimeInterval = 18
     private(set) var samples: [AIActivitySample] = []
     private var idleWiredBaseline: UInt64?
+    private var appActivity = RAMAppActivity()
 
     mutating func append(_ servers: [ServerReading], memory: MemoryReading? = nil,
                          listenerPIDs: [Provider: Int32] = [:], additionalModelPIDs: Set<Int32> = [], at date: Date = .now) {
@@ -265,14 +393,26 @@ struct AIActivityHistory {
         let splash = servers.first { $0.id == .splash }
         let splashResident = splash?.gpuModels?.contains { $0.resident } == true
         let splashActive = splashResident || [.loading, .working, .stopping].contains(splash?.activity ?? .offline)
-        if let memory, !splashActive,
+        let otherServerModelActive = servers.contains { server in
+            guard server.id != .splash else { return false }
+            if [.loading, .working, .stopping, .queued].contains(server.activity) { return true }
+            if server.gpuModels?.contains(where: \.resident) == true { return true }
+            return server.models.contains {
+                $0.id != "comfy-cache" && [.working, .loading, .stopping, .idle, .unknown].contains($0.activity)
+            }
+        }
+        let hasStandaloneOrExternalModel = !additionalModelPIDs.isEmpty || (memory?.processes.contains {
+            $0.isStandaloneModelServer || $0.estimatedMappedWiredBytes > 0
+        } == true)
+        if let memory, !splashActive, !otherServerModelActive, !hasStandaloneOrExternalModel,
            [.offline, .empty, .unloaded].contains(splash?.activity ?? .offline) {
             idleWiredBaseline = min(idleWiredBaseline ?? memory.wired, memory.wired)
         }
+        let workingKeys = appActivity.workingKeys(in: memory, date: date)
         samples.append(AIActivitySample(date: date, servers: servers, work: work, memory: memory,
                                         listenerPIDs: listenerPIDs, additionalModelPIDs: additionalModelPIDs,
                                         activeSplashBytes: splashActive ? splash?.bytes ?? 0 : 0,
-                                        idleWiredBaseline: idleWiredBaseline))
+                                        idleWiredBaseline: idleWiredBaseline, workingKeys: workingKeys))
     }
 
     var intervals: [AIActivityInterval] {
@@ -321,7 +461,11 @@ struct AIActivityHistory {
                 return model.activity == .idle
             }
         }
-        return resident ? .idle : nil
+        if resident { return .idle }
+        if latest.standaloneModelRows.contains(where: { AIWorkKind.classifyStandalone($0) == kind }) {
+            return .idle
+        }
+        return nil
     }
 
     var totalRAM: UInt64 {
@@ -385,7 +529,8 @@ struct AIActivityHistory {
         if let work = sample.work.first {
             return work.title + (sample.work.count > 1 ? tr(" 외 \(sample.work.count - 1)개") : "")
         }
-        return sample.servers.contains { $0.activity != .offline } ? tr("생성 작업이 쉬고 있어요") : tr("연결된 AI 서버가 없어요")
+        return sample.servers.contains { $0.activity != .offline } || !sample.standaloneModelRows.isEmpty
+            ? tr("생성 작업이 쉬고 있어요") : tr("연결된 AI 서버가 없어요")
     }
     private var inspection: String {
         guard let sample = selected else { return detail }
@@ -393,6 +538,9 @@ struct AIActivityHistory {
                       tr("남은 램") + " " + ram(sample.ram?.available)]
         let categories = RAMCategory.allCases.map { $0.title + " " + ram($0.bytes(in: sample.ram)) }
         let memory = totals + categories + sample.measured.map { $0.id.title + " " + ram($0.bytes) }
+            + sample.standaloneModelRows.map { row in
+                (row.detail.map { "\(row.title) · \($0)" } ?? row.title) + " " + ram(row.bytes)
+            }
         let live = lanes.compactMap { kind -> String? in
             history.currentActivity(kind).map { kind.title + " · " + laneStatus($0, kind: kind) }
         }
@@ -437,17 +585,26 @@ struct AIActivityHistory {
         let sample = selected
         let rows = category == .system ? sample?.systemRows ?? [] : sample?.appRows ?? []
         let servers = sample?.measured ?? []
+        let standalone = sample?.standaloneModelRows ?? []
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(category.title).font(.system(size: 13, weight: .semibold))
                 Spacer()
                 xButton(tr("세부 목록 닫기")) { cursor.expandedCategory = nil }
             }
-            Text(category == .system ? tr("고정 메모리 기준 · 주요 시스템 프로세스") :
-                 tr("측정한 항목별 사용량 · 그래프 합계와 다를 수 있어요"))
-                .font(.system(size: 11)).foregroundStyle(MonitorPalette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if category == .models ? servers.isEmpty : rows.isEmpty {
+            if category == .system, let total = sample?.ram?.system {
+                let measured = rows.reduce(UInt64(0)) { $0 + $1.bytes }
+                Text(tr("목록 합계 ") + ram(measured) + (total > measured
+                     ? tr(" · 목록 밖 고정 램(추정) ") + ram(total - measured)
+                     : measured > total ? tr(" · 그래프는 전체 사용 램 범위로 조정") : ""))
+                    .font(.system(size: 11)).foregroundStyle(MonitorPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(tr("측정한 항목별 사용량(스왑·압축 포함) · 그래프 합계와 다를 수 있어요"))
+                    .font(.system(size: 11)).foregroundStyle(MonitorPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if category == .models ? servers.isEmpty && standalone.isEmpty : rows.isEmpty {
                 Text(tr("확인된 항목이 없어요."))
                     .font(.callout).foregroundStyle(MonitorPalette.secondary)
             } else {
@@ -461,6 +618,14 @@ struct AIActivityHistory {
                                           bytes: server.bytes, actionTitle: tr("램에서 내리기"),
                                           prompt: cursor.fraction == nil ? modelReleasePrompt?(server) : nil) {
                                     ProviderIcon(provider: server.id, size: 16)
+                                }
+                            }
+                            ForEach(standalone) { row in
+                                detailRow(title: row.title,
+                                          detail: row.detail.map { tr("로컬 모델 · \($0)") } ?? tr("로컬 모델 서버"),
+                                          bytes: row.bytes,
+                                          actionTitle: "", prompt: nil) {
+                                    Image(systemName: "cpu").foregroundStyle(category.color)
                                 }
                             }
                         } else {
@@ -480,7 +645,7 @@ struct AIActivityHistory {
                         }
                     }
                 }
-                .frame(height: min(154, CGFloat(category == .models ? servers.count : rows.count) * 34))
+                .frame(height: min(154, CGFloat(category == .models ? servers.count + standalone.count : rows.count) * 34))
             }
         }
         .padding(8)

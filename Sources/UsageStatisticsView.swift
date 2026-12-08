@@ -295,7 +295,7 @@ struct UsageStatisticsView: View {
             Text(score == nil ? tr("기록이 충분해지면 판정해요.") :
                  tr("하루 30분을 기준으로 잰 재미용 지표예요."))
                 .font(.caption).foregroundStyle(MonitorPalette.secondary)
-            Text(tr("완료와 돈값은 성공을 확인한 Splash 대화부터 집계해요."))
+            Text(tr("지표와 돈값은 생성 시간을 확인한 Splash·ComfyUI 완료 작업으로 계산해요."))
                 .font(.caption).foregroundStyle(MonitorPalette.secondary)
         }
         .padding(14)

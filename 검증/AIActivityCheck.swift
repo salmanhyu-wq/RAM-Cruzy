@@ -36,8 +36,8 @@ import SwiftUI
         let reading = history.samples.last!.ram!
         precondition(reading.system == 5 * gb && reading.apps == 34 * gb && reading.models == 2 * gb)
         precondition(reading.used == 41 * gb && reading.available == 23 * gb)
-        let saturated = RAMBreakdown(memory(), modelBytes: UInt64.max, observedAppBytes: 20 * gb)
-        precondition(saturated.system == 5 * gb && saturated.apps > 0 && saturated.used == 41 * gb)
+        let saturated = RAMBreakdown(memory(), modelBytes: UInt64.max, observedAppBytes: 20 * gb, observedSystemBytes: 3 * gb)
+        precondition(saturated.system == 3 * gb && saturated.apps > 0 && saturated.used == 41 * gb)
         var aliases = AIActivityHistory()
         let shared = [
             ServerReading(id: .mlxServe, detail: "", activity: .idle, bytes: 6 * gb),
@@ -78,7 +78,58 @@ import SwiftUI
                                         gpuModels: [GPUModelReading(id: "test", title: "Test", resident: false)])],
                          memory: partial, at: now.addingTimeInterval(9))
         let loading = startChat.samples.last!.ram!
-        precondition(loading.system == 5 * gb && loading.apps > 0 && loading.used == 39 * gb)
+        precondition(loading.system == gb && loading.apps > 0 && loading.used == 39 * gb)
+        let lmApp = ProcessMemory(id: 700, title: "LM Studio", bytes: gb, appID: "ai.elementlabs.lmstudio")
+        let lmRunner = ProcessMemory(id: 701, title: "llmster", bytes: 8 * gb, appID: nil,
+                                     executablePath: "/usr/local/bin/llmster")
+        let ollama = ProcessMemory(id: 702, title: "ollama", bytes: 4 * gb, appID: nil,
+                                   executablePath: "/opt/homebrew/bin/ollama")
+        var appsHistory = AIActivityHistory()
+        appsHistory.append([ServerReading(id: .mlxServe, detail: "", activity: .idle, bytes: gb)],
+                           memory: memory(used: 41 * gb, wired: 5 * gb,
+                                          processes: [lmApp, lmRunner, ollama, browser, service]), at: now)
+        let appsSample = appsHistory.samples.last!
+        precondition(appsSample.measured.map(\.id) == [.lmStudio, .mlxServe])
+        precondition(appsSample.measured.first?.bytes == 9 * gb)
+        precondition(appsSample.standaloneModelRows.map(\.title) == ["ollama"])
+        precondition(appsSample.appRows.map(\.title) == ["Browser"])
+        // A resident engine can account for wired RAM even when Splash is idle.
+        let engine = ProcessMemory(id: 920, title: "로컬 엔진", bytes: 25 * gb, appID: nil)
+        let otherApp = ProcessMemory(id: browser.id, title: browser.title, bytes: 20 * gb, appID: browser.appID,
+                                     executablePath: browser.executablePath)
+        let macService = ProcessMemory(id: service.id, title: service.title, bytes: 3 * gb, appID: nil,
+                                       executablePath: service.executablePath)
+        var wiredHistory = AIActivityHistory()
+        wiredHistory.append([], memory: memory(used: 49 * gb, wired: 27 * gb,
+                            processes: [engine, otherApp, macService]), additionalModelPIDs: [engine.id], at: now)
+        let wiredSample = wiredHistory.samples.last!
+        precondition(wiredSample.ram?.system == 4 * gb, "로컬 엔진이 쓰는 램이 macOS에 중복 배정됐어요")
+        precondition(wiredSample.ram?.models == 25 * gb && wiredSample.ram?.apps == 20 * gb)
+        precondition(wiredSample.systemRows.map(\.bytes) == [3 * gb])
+        // A standalone mmap/Metal engine (like llama-server) reports small phys_footprint
+        // while wiring model weights into resident and system wired memory.
+        let llama = ProcessMemory(id: 925, title: "llama-server", bytes: 4 * gb, appID: nil,
+                                  executablePath: "/opt/homebrew/bin/llama-server",
+                                  residentBytes: 40 * gb)
+        var llamaHistory = AIActivityHistory()
+        llamaHistory.append([ServerReading(id: .splash, detail: "", activity: .unloaded, bytes: 2 * gb)],
+                            memory: memory(used: 52 * gb, wired: 41 * gb,
+                                           processes: [llama, browser, macService]), at: now)
+        let llamaSample = llamaHistory.samples.last!
+        precondition(llamaSample.standaloneModelRows.map(\.bytes) == [40 * gb], "llama-server 매핑 램이 누락됐어요")
+        precondition(llamaSample.ram?.system == 3 * gb, "llama-server 고정 램이 macOS로 떠넘겨졌어요")
+        precondition((llamaSample.ram?.models ?? 0) >= 35 * gb && llamaSample.ram?.used == 52 * gb)
+        checkStandaloneModelServers(browser: browser, macService: macService)
+        let webHelper = ProcessMemory(id: 950, title: "웹 콘텐츠", bytes: gb, appID: "com.apple.WebKit.WebContent",
+                                      executablePath: "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent")
+        precondition(!webHelper.isMacSystemProcess && webHelper.ramListKey == "pid-950")
+        var earlierStatistics = UsageHistory(began: now)
+        let hour = UsageHistory.hour(now)
+        earlierStatistics.hours[hour, default: UsageHour()].peakRAM = 60 * gb
+        earlierStatistics.recordRAM(appsSample.ram!, at: now)
+        let summary = earlierStatistics.summarize(Calendar.current.dateInterval(of: .hour, for: now)!)
+        precondition(summary.peakRAM == 60 * gb && summary.peakBreakdown?.models == 14 * gb)
+        checkUsageScoreAndComfyDuration()
         aliases.append(shared, at: now.addingTimeInterval(3))
         precondition(aliases.samples.last?.ram == nil && aliases.totalRAM == 64 * gb)
 
@@ -130,6 +181,163 @@ import SwiftUI
         print("AI 램 합계, 용도 분류, 실제 구간 경계, 관측 공백, 유휴·연결 끊김, 5분 보존, 밝음·어두움 화면 검증 통과")
     }
 
+    static func checkUsageScoreAndComfyDuration() {
+        let dayInterval = Calendar.current.dateInterval(of: .day, for: now)!
+        let dayStart = dayInterval.start
+
+        // 1. GenerationReceipt clamping & validation
+        precondition(GenerationReceipt(id: "neg", finished: dayStart, seconds: -5, kind: .image).seconds == 0)
+        precondition(GenerationReceipt(id: "max", finished: dayStart, seconds: 5000, kind: .video).seconds == 3600)
+        precondition(GenerationReceipt(id: "nan", finished: dayStart, seconds: .nan, kind: .image).seconds == 0)
+
+        // 2. ComfyGenerationHistory.receipt extracts real seconds from execution_start -> execution_success
+        let promptID = "12345678-1234-1234-1234-123456789abc"
+        let startedAt = dayStart.addingTimeInterval(10)
+        let finishedAt = dayStart.addingTimeInterval(55) // 45s duration
+        let nodes: [String: [String: Any]] = [
+            "1": ["class_type": "KSampler", "inputs": ["steps": 20, "denoise": 1.0] as [String: Any]],
+            "2": ["class_type": "VAEDecode", "inputs": ["samples": ["1", 0] as [Any]]],
+            "3": ["class_type": "SaveImage", "inputs": ["images": ["2", 0] as [Any]]]
+        ]
+        let record: [String: Any] = [
+            "prompt": [1, promptID, nodes, [:], ["3"]],
+            "outputs": ["3": ["images": [["type": "output", "filename": "render.png"]]]],
+            "status": [
+                "status_str": "success",
+                "completed": true,
+                "messages": [
+                    ["execution_start", ["prompt_id": promptID, "timestamp": startedAt.timeIntervalSince1970 * 1000]],
+                    ["execution_cached", ["prompt_id": promptID, "nodes": [String]()]],
+                    ["execution_success", ["prompt_id": promptID, "timestamp": finishedAt.timeIntervalSince1970 * 1000]]
+                ]
+            ]
+        ]
+        let receipt = ComfyGenerationHistory.receipt(id: promptID, record: record)
+        precondition(receipt != nil, "ComfyUI 완료 기록 파싱 실패")
+        precondition(receipt!.kind == .image && abs(receipt!.seconds - 45) < 0.001, "ComfyUI 생성 시간 추출 실패")
+
+        // 3. UsageHistory.accept(..., source: .comfy) adds duration to confirmedSeconds and lifetimeConfirmedSeconds
+        var comfyUsage = UsageHistory(began: dayStart)
+        comfyUsage.resetUnverifiedTotals()
+        comfyUsage.accept([], at: dayStart, source: .comfy)
+        precondition(comfyUsage.score(in: dayInterval, now: dayStart.addingTimeInterval(3600)) == nil,
+                     "관측·작업이 모두 없으면 점수가 nil이어야 해요")
+        comfyUsage.accept([receipt!], at: dayStart.addingTimeInterval(60), source: .comfy)
+        precondition(comfyUsage.lifetimeCompleted == 1)
+        precondition(abs(comfyUsage.lifetimeConfirmedSeconds - 45) < 0.001, "ComfyUI 누적 확인 시간 반영 실패")
+        precondition(abs(comfyUsage.summarize(dayInterval).confirmedSeconds - 45) < 0.001, "ComfyUI 구간 확인 시간 반영 실패")
+
+        // 4. UsageRecorder.observe marks completionCoverage when only ComfyUI is online with receipts
+        var recorder = UsageRecorder()
+        var recorded = UsageHistory(began: dayStart)
+        recorded.resetUnverifiedTotals()
+        var comfyOnlyHistory = AIActivityHistory()
+        let comfyOnly = [
+            ServerReading(id: .splash, detail: "", activity: .offline),
+            ServerReading(id: .comfy, detail: "", activity: .idle, generationReceipts: [])
+        ]
+        comfyOnlyHistory.append(comfyOnly, at: dayStart)
+        recorder.observe(comfyOnlyHistory.samples.last!, in: &recorded)
+        comfyOnlyHistory.append(comfyOnly, at: dayStart.addingTimeInterval(10))
+        recorder.observe(comfyOnlyHistory.samples.last!, in: &recorded)
+        precondition(abs(recorded.summarize(dayInterval).completionCoverage - 10) < 0.001,
+                     "ComfyUI 단독 관측 시 completionCoverage가 기록되어야 해요")
+
+        // 5. UsageHistory.score tolerates multi-hour sleep/gap when confirmed work exists (1h observed + 15m work in 6h -> 50)
+        var gapUsage = UsageHistory(began: dayStart)
+        gapUsage.resetUnverifiedTotals()
+        gapUsage.accept([], at: dayStart, source: .comfy)
+        gapUsage.recordInterval(from: dayStart, to: dayStart.addingTimeInterval(3600), kinds: [], completionSource: true)
+        let fifteenMinutes = GenerationReceipt(id: "comfy:gap-work", finished: dayStart.addingTimeInterval(3600),
+                                               seconds: 900, kind: .video)
+        gapUsage.accept([fifteenMinutes], at: dayStart.addingTimeInterval(3600), source: .comfy)
+        let sixHoursLater = dayStart.addingTimeInterval(6 * 3600)
+        precondition(gapUsage.score(in: dayInterval, now: sixHoursLater) == 50,
+                     "장시간 절전·공백 후에도 확인된 작업이 있으면 점수가 계산되어야 해요")
+
+        // 6. Zero confirmed work: >= 10m coverage -> 0, brief coverage (< 10m in 6h) -> nil
+        var idleLong = UsageHistory(began: dayStart)
+        idleLong.resetUnverifiedTotals()
+        idleLong.accept([], at: dayStart, source: .comfy)
+        idleLong.recordInterval(from: dayStart, to: dayStart.addingTimeInterval(600), kinds: [], completionSource: true)
+        precondition(idleLong.score(in: dayInterval, now: sixHoursLater) == 0,
+                     "10분 이상 관측됐고 작업이 0이면 0점이어야 해요")
+
+        var idleBrief = UsageHistory(began: dayStart)
+        idleBrief.resetUnverifiedTotals()
+        idleBrief.accept([], at: dayStart, source: .comfy)
+        idleBrief.recordInterval(from: dayStart, to: dayStart.addingTimeInterval(120), kinds: [], completionSource: true)
+        precondition(idleBrief.score(in: dayInterval, now: sixHoursLater) == nil,
+                     "관측이 10분 미만이고 작업이 0이면 nil이어야 해요")
+    }
+
+    static func checkStandaloneModelServers(browser: ProcessMemory, macService: ProcessMemory) {
+        // 1. ProcessMemory.standaloneModelHint(arguments:)
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--model", "/path/to/Qwen4-35B-A3B-Q8_0.gguf", "--alias", "Qwen4-Alias"
+        ]) == "Qwen4-Alias", "--alias가 --model보다 우선되어야 해요")
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--alias=Qwen4-Inline", "-m", "other.gguf"
+        ]) == "Qwen4-Inline")
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "-a", "ShortAlias", "--model=/path/model.gguf"
+        ]) == "ShortAlias")
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--model", "/path/to/Qwen4-35B-A3B-Q8_0.gguf"
+        ]) == "Qwen4-35B-A3B-Q8_0")
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "-m", "model.gguf"
+        ]) == "model")
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--model=/path/model.gguf"
+        ]) == "model")
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--alias", "--port", "8080", "--model", "/models/weights.safetensors"
+        ]) == "weights", "하이픈으로 시작하는 잘못된 --alias 값은 무시하고 --model로 폴백해야 해요")
+        let longName = String(repeating: "a", count: 80)
+        precondition(ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--model", "/models/\(longName).bin"
+        ])?.count == 60, "모델 힌트 길이는 60자로 제한되어야 해요")
+        precondition(ProcessMemory.standaloneModelHint(arguments: ["ollama", "serve"]) == nil)
+
+        // 2. standaloneModelRows detail, idle -> working activity, and timeline intervals
+        let hint = ProcessMemory.standaloneModelHint(arguments: [
+            "llama-server", "--model", "/path/to/Qwen4-35B-A3B-Q8_0.gguf"
+        ])
+        var llama = ProcessMemory(id: 926, title: "llama-server", bytes: 4 * gb, appID: nil,
+                                  executablePath: "/opt/homebrew/bin/llama-server",
+                                  cpuTime: 10.0, startedAt: 500, residentBytes: 36 * gb,
+                                  modelHint: hint)
+        var history = AIActivityHistory()
+        history.append([], memory: memory(used: 54 * gb, wired: 38 * gb,
+                                          processes: [llama, browser, macService]), at: now)
+        let idleSample = history.samples.last!
+        precondition(idleSample.standaloneModelRows.map(\.title) == ["llama-server"])
+        precondition(idleSample.standaloneModelRows.map(\.detail) == ["Qwen4-35B-A3B-Q8_0"],
+                     "standaloneModelRows에 모델 힌트가 담겨야 해요")
+        precondition(idleSample.standaloneModelRows.first?.active == false)
+        precondition(idleSample.work.isEmpty)
+        precondition(history.currentActivity(.chat) == .idle,
+                     "유휴 상태의 단독 llama-server는 대화 레인에서 .idle로 표시되어야 해요")
+        precondition(idleSample.bytes == 36 * gb, "단독 모델 서버 램이 중복 합산되면 안 돼요")
+        precondition(idleSample.ram?.system == 3 * gb && idleSample.ram?.used == 54 * gb)
+
+        // Simulate CPU work on llama-server (0.6s CPU over 3s = 20% >= 2% threshold)
+        llama.cpuTime += 0.6
+        history.append([], memory: memory(used: 54 * gb, wired: 38 * gb,
+                                          processes: [llama, browser, macService]), at: now.addingTimeInterval(3))
+        let busySample = history.samples.last!
+        precondition(busySample.standaloneModelRows.first?.active == true)
+        precondition(history.currentActivity(.chat) == .working,
+                     "CPU 사용이 감지된 llama-server는 .working으로 표시되어야 해요")
+        precondition(history.intervals.contains {
+            $0.work.kind == .chat && $0.work.activity == .working &&
+                $0.work.title == "llama-server · Qwen4-35B-A3B-Q8_0"
+        }, "단독 모델 서버의 활성 작업이 타임라인 구간에 기록되어야 해요")
+        precondition(busySample.bytes == 36 * gb)
+        precondition(busySample.ram?.used == 54 * gb)
+    }
+
     static func readings(_ step: Int) -> [ServerReading] {
         let chatting = (5..<39).contains(step) || (55..<74).contains(step)
         let imaging = (25..<55).contains(step)
@@ -148,7 +356,9 @@ import SwiftUI
 
     static func memory(used: UInt64 = 41 * gb, wired: UInt64 = 5 * gb, processes: [ProcessMemory] = [
         ProcessMemory(id: 600, title: "Browser", bytes: 12 * gb, appID: "test.browser",
-                      executablePath: "/Applications/Browser.app/Contents/MacOS/Browser")
+                      executablePath: "/Applications/Browser.app/Contents/MacOS/Browser"),
+        ProcessMemory(id: 601, title: "WindowServer", bytes: 3 * gb, appID: nil,
+                      executablePath: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer")
     ]) -> MemoryReading {
         MemoryReading(total: 64 * gb, used: used, wired: wired, compressed: 3 * gb,
                       swap: 2 * gb, swapIn: gb, swapOut: 2 * gb, pressure: 1, processes: processes)

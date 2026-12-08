@@ -8,6 +8,100 @@ struct ProcessMemory: Identifiable, Sendable {
     let bytes: UInt64
     let appID: String?
     var executablePath: String? = nil
+    var cpuTime: TimeInterval = 0
+    var startedAt: UInt64 = 0
+    var residentBytes: UInt64 = 0
+    var mappedWiredBytes: UInt64 = 0
+    var modelHint: String? = nil
+
+    static func isStandaloneCLIModelEngine(_ executablePath: String?) -> Bool {
+        guard let path = executablePath else { return false }
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        return ["llama-server", "llama-cli", "llama-mtmd-cli", "ollama",
+                "mlx_lm.server", "mlx_lm_server"].contains(name)
+    }
+
+    static func isMappedModelEngine(_ executablePath: String?) -> Bool {
+        guard let path = executablePath else { return false }
+        if isStandaloneCLIModelEngine(path) { return true }
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        if name == "llmster" {
+            return true
+        }
+        if name == "splash", path.contains("/Splash.app/") || path.contains("/Splash 한국어.app/") {
+            return true
+        }
+        return false
+    }
+
+    static func standaloneModelHint(arguments: [String]) -> String? {
+        var aliasCandidate: String?
+        var modelCandidate: String?
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--alias" || arg == "-a" {
+                if index + 1 < arguments.count, let cleaned = cleanModelHint(arguments[index + 1]) {
+                    if aliasCandidate == nil { aliasCandidate = cleaned }
+                    index += 2
+                    continue
+                }
+            } else if arg.hasPrefix("--alias=") {
+                let raw = String(arg.dropFirst("--alias=".count))
+                if let cleaned = cleanModelHint(raw), aliasCandidate == nil {
+                    aliasCandidate = cleaned
+                }
+            } else if arg == "--model" || arg == "-m" {
+                if index + 1 < arguments.count, let cleaned = cleanModelHint(arguments[index + 1]) {
+                    if modelCandidate == nil { modelCandidate = cleaned }
+                    index += 2
+                    continue
+                }
+            } else if arg.hasPrefix("--model=") {
+                let raw = String(arg.dropFirst("--model=".count))
+                if let cleaned = cleanModelHint(raw), modelCandidate == nil {
+                    modelCandidate = cleaned
+                }
+            }
+            index += 1
+        }
+        return aliasCandidate ?? modelCandidate
+    }
+
+    private static func cleanModelHint(_ raw: String) -> String? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !value.hasPrefix("-") else { return nil }
+        let weightExtensions = [".gguf", ".safetensors", ".bin"]
+        let lower = value.lowercased()
+        let hasWeightExtension = weightExtensions.contains { lower.hasSuffix($0) }
+        if value.contains("/") || hasWeightExtension {
+            value = URL(fileURLWithPath: value).lastPathComponent
+            let lowerName = value.lowercased()
+            for ext in weightExtensions where lowerName.hasSuffix(ext) {
+                value = String(value.dropLast(ext.count))
+                break
+            }
+        }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value != "/", value != ".", value != ".." else { return nil }
+        if value.count > 60 {
+            value = String(value.prefix(60))
+        }
+        return value
+    }
+
+    var isMappedModelEngine: Bool { Self.isMappedModelEngine(executablePath) }
+
+    /// Clean file-backed mmap pages (such as Metal-wired GGUF weights) appear in
+    /// `ri_resident_size` and system `wired` memory, but not in `ri_phys_footprint`.
+    var effectiveBytes: UInt64 {
+        isMappedModelEngine ? max(bytes, residentBytes) : bytes
+    }
+
+    var estimatedMappedWiredBytes: UInt64 {
+        if mappedWiredBytes > 0 { return mappedWiredBytes }
+        return isMappedModelEngine && residentBytes > bytes ? residentBytes - bytes : 0
+    }
 }
 
 struct MemoryReading: Sendable {
@@ -20,6 +114,8 @@ struct MemoryReading: Sendable {
     let swapOut: UInt64
     let pressure: Int32?
     let processes: [ProcessMemory]
+    var uptime: TimeInterval? = nil
+    var frontmostPID: Int32? = nil
 }
 
 struct AppProcess: Sendable {
@@ -71,6 +167,12 @@ struct ComfyProcess: Equatable, Sendable {
 }
 
 enum MacMemory {
+    private static let secondsPerCPUTick: Double = {
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        return Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+    }()
+
     static func currentPressure() -> Int32? {
         var level: Int32 = 0
         var size = MemoryLayout<Int32>.size
@@ -78,7 +180,8 @@ enum MacMemory {
         return result == 0 && [1, 2, 4].contains(level) ? level : nil
     }
 
-    static func snapshot(apps: [Int32: AppProcess]) -> MemoryReading? {
+    static func snapshot(apps: [Int32: AppProcess], frontmostPID: Int32? = nil) -> MemoryReading? {
+        let uptime = ProcessInfo.processInfo.systemUptime
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
         var vm = vm_statistics64()
@@ -100,7 +203,8 @@ enum MacMemory {
         _ = sysctlbyname("vm.swapusage", &swap, &size, nil, 0)
         return MemoryReading(total: ProcessInfo.processInfo.physicalMemory, used: used, wired: wired,
             compressed: compressed, swap: swap.xsu_used, swapIn: vm.swapins * pageSize,
-            swapOut: vm.swapouts * pageSize, pressure: currentPressure(), processes: processes(apps: apps))
+            swapOut: vm.swapouts * pageSize, pressure: currentPressure(), processes: processes(apps: apps),
+            uptime: uptime, frontmostPID: frontmostPID)
     }
 
     static func listeningProcess(port: Int) -> Int32? {
@@ -182,8 +286,21 @@ enum MacMemory {
                 : launchExecutablePath(pid)
             let executable = executablePath.map { URL(fileURLWithPath: $0).lastPathComponent }
             let app = apps[pid]
+            let isMappedEngine = ProcessMemory.isMappedModelEngine(executablePath)
+            let mappedExtra = isMappedEngine &&
+                usage.ri_resident_size > usage.ri_phys_footprint
+                ? usage.ri_resident_size - usage.ri_phys_footprint : 0
+            let effectiveBytes = usage.ri_phys_footprint + mappedExtra
+            let modelHint = isMappedEngine && ProcessMemory.isStandaloneCLIModelEngine(executablePath)
+                ? processArguments(pid).flatMap(ProcessMemory.standaloneModelHint)
+                : nil
             return ProcessMemory(id: pid, title: app?.name ?? executable ?? tr("프로세스 \(pid)"),
-                                 bytes: usage.ri_phys_footprint, appID: app?.id, executablePath: executablePath)
+                                 bytes: effectiveBytes, appID: app?.id, executablePath: executablePath,
+                                 cpuTime: Double(usage.ri_user_time + usage.ri_system_time) * secondsPerCPUTick,
+                                 startedAt: usage.ri_proc_start_abstime,
+                                 residentBytes: usage.ri_resident_size,
+                                 mappedWiredBytes: mappedExtra,
+                                 modelHint: modelHint)
         }.sorted { $0.bytes > $1.bytes }
     }
 }

@@ -140,7 +140,7 @@ func memoryStatusText(_ value: Int32?) -> String {
     }
 }
 
-@MainActor private final class QuickPanelState: ObservableObject {
+@MainActor final class QuickPanelState: ObservableObject {
     @Published var pending: Confirmation?
     @Published var servers = false
     @Published var maximumHeight: CGFloat = 720
@@ -160,7 +160,7 @@ func memoryStatusText(_ value: Int32?) -> String {
     @ObservedObject private var panelState: QuickPanelState
     private var pending: Confirmation? { panelState.pending }
 
-    init(model: DashboardModel, close: @escaping () -> Void = {}, resize: @escaping () -> Void = {},
+    init(model: DashboardModel, state: QuickPanelState? = nil, close: @escaping () -> Void = {}, resize: @escaping () -> Void = {},
          openSettings: (() -> Void)? = nil, openBoost: (() -> Void)? = nil, open: @escaping () -> Void) {
         self.model = model
         self.close = close
@@ -168,7 +168,7 @@ func memoryStatusText(_ value: Int32?) -> String {
         self.openSettings = openSettings
         self.openBoost = openBoost
         self.open = open
-        panelState = QuickPanelState()
+        panelState = state ?? QuickPanelState()
     }
 
     private var jobs: [QuickEntry] {
@@ -203,11 +203,14 @@ func memoryStatusText(_ value: Int32?) -> String {
         let ordered = firstRows + idle.dropFirst() + jobs.dropFirst() + modelsToCheck
         let represented = Set(ordered.map(\.provider))
         let other = model.occupied.filter { $0.hasObservedRAM && !represented.contains($0.id) }
+        let standalone = model.aiActivity.samples.last?.standaloneModelRows ?? []
+        let activeCount = jobs.count + standalone.filter(\.active).count
         let maximumBodyHeight = max(0, panelState.maximumHeight - Self.headerHeight)
         VStack(spacing: 0) {
             header
             ScrollView {
-                panelContent(idleCount: idle.count, entries: ordered, other: other, activeCount: jobs.count)
+                panelContent(idleCount: idle.count, entries: ordered, other: other,
+                             standalone: standalone, activeCount: activeCount)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -236,7 +239,8 @@ func memoryStatusText(_ value: Int32?) -> String {
         }
     }
 
-    private func panelContent(idleCount: Int, entries: [QuickEntry], other: [ServerReading], activeCount: Int) -> some View {
+    private func panelContent(idleCount: Int, entries: [QuickEntry], other: [ServerReading],
+                              standalone: [RAMProcessRow], activeCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             if let pending {
                 promptBox(pending)
@@ -283,8 +287,8 @@ func memoryStatusText(_ value: Int32?) -> String {
                         .padding(8)
                         .background(MonitorPalette.surface, in: RoundedRectangle(cornerRadius: 7))
                 }
-                if !entries.isEmpty || !other.isEmpty {
-                    occupiedList(entries: entries, other: other, activeCount: activeCount)
+                if !entries.isEmpty || !other.isEmpty || !standalone.isEmpty {
+                    occupiedList(entries: entries, other: other, standalone: standalone, activeCount: activeCount)
                 }
             }
         }
@@ -390,7 +394,8 @@ func memoryStatusText(_ value: Int32?) -> String {
         return tr("지금 비울 쉬는 AI가 없어요")
     }
 
-    private func occupiedList(entries: [QuickEntry], other: [ServerReading], activeCount: Int) -> some View {
+    private func occupiedList(entries: [QuickEntry], other: [ServerReading],
+                              standalone: [RAMProcessRow], activeCount: Int) -> some View {
         let firstByProvider = Dictionary(entries.map { ($0.provider, $0.id) }, uniquingKeysWith: { first, _ in first })
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -421,8 +426,38 @@ func memoryStatusText(_ value: Int32?) -> String {
                     listDivider
                     usageRow(server)
                 }
+                ForEach(standalone) { row in
+                    listDivider
+                    standaloneRow(row)
+                }
             }
         }
+    }
+
+    private func standaloneRow(_ row: RAMProcessRow) -> some View {
+        let detail = row.detail ?? tr("로컬 모델 서버")
+        return GridRow(alignment: .center) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(RAMCategory.models.color)
+                    .frame(width: 19, height: 19)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.title).font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MonitorPalette.text)
+                        .lineLimit(1)
+                    Text(detail).font(.system(size: 11)).foregroundStyle(MonitorPalette.secondary).lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .help(detail)
+            activityStatus(row.active ? .working : .idle)
+            usageValue(row.bytes)
+            Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+        }
+        .padding(.vertical, 7)
     }
 
     private var listDivider: some View {
@@ -557,12 +592,20 @@ func memoryStatusText(_ value: Int32?) -> String {
                 Button(tr("돌아가기")) { setPending(nil) }
                     .buttonStyle(MonitorButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button(prompt.button, role: .destructive) {
-                    setPending(nil)
-                    Task { await prompt.run() }
+                if prompt.destructive {
+                    Button(prompt.button, role: .destructive) {
+                        setPending(nil)
+                        Task { await prompt.run() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                } else {
+                    Button(prompt.button) {
+                        setPending(nil)
+                        Task { await prompt.run() }
+                    }
+                    .buttonStyle(MonitorButtonStyle(prominent: true))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
             }
         }
         .padding(11)
