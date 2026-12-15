@@ -484,6 +484,79 @@ struct AIActivityHistory {
     @Published var expandedCategory: RAMCategory?
 }
 
+// The menu panel reads its fitting size during layout. Give it the current reveal
+// height on each frame, keeping the rows at their natural size behind the clip.
+private struct DetailReveal: AnimatableModifier {
+    var animatableData: CGFloat
+
+    func body(content: Content) -> some View {
+        content.frame(height: max(0, animatableData), alignment: .top).clipped()
+    }
+}
+
+private typealias DrawerState<Value> = SwiftUI.State<Value>
+
+// Different categories may be the same height. Reveal new rows even when
+// there is no change in the size of the panel.
+private struct DetailMask: View {
+    @DrawerState private var revealed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Rectangle()
+            .scaleEffect(x: 1, y: revealed || reduceMotion ? 1 : 0, anchor: .top)
+            .animation(reduceMotion ? nil : MonitorMotion.unfold, value: revealed)
+            .onAppear { revealed = true }
+    }
+}
+
+private struct RAMDetailDrawer<Rows: View>: View {
+    let selection: RAMCategory?
+    let rows: (RAMCategory) -> Rows
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @DrawerState private var presented: RAMCategory?
+    @DrawerState private var measured: CGFloat = 0
+    @DrawerState private var measuredFor: RAMCategory?
+    @DrawerState private var open = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let presented {
+                rows(presented)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 6)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                        let changing = measuredFor != presented && !reduceMotion
+                        measuredFor = presented
+                        withAnimation(changing ? MonitorMotion.unfold : nil) { measured = height }
+                    }
+                    .mask { DetailMask() }
+                    .id(presented)
+            }
+        }
+        .modifier(DetailReveal(animatableData: open ? measured : 0))
+        .allowsHitTesting(selection != nil)
+        .accessibilityHidden(selection == nil)
+        .onChange(of: selection, initial: true) { _, next in
+            if let next {
+                presented = next
+                withAnimation(reduceMotion ? nil : MonitorMotion.unfold) { open = true }
+            } else if presented != nil {
+                // Retain the rows until the closing animation completes. A quick
+                // second click can reverse the motion before then.
+                withAnimation(reduceMotion ? nil : MonitorMotion.fold, completionCriteria: .removed) {
+                    open = false
+                } completion: {
+                    guard !open else { return }
+                    presented = nil
+                    measured = 0
+                    measuredFor = nil
+                }
+            }
+        }
+    }
+}
+
 @MainActor struct AIActivityChart: View {
     let history: AIActivityHistory
     var compact = false
@@ -562,9 +635,10 @@ struct AIActivityHistory {
                     Text(category.title).font(.system(size: 12, weight: .semibold))
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(expanded ? category.color : MonitorPalette.secondary)
                         .rotationEffect(.degrees(expanded ? -180 : 0))
-                        .animation(reduceMotion ? nil : MonitorMotion.selection, value: expanded)
-                        .font(.system(size: 7, weight: .semibold)).foregroundStyle(MonitorPalette.secondary)
+                        .animation(reduceMotion ? nil : (expanded ? MonitorMotion.unfold : MonitorMotion.fold), value: expanded)
                 }
                 Text(ram(category.bytes(in: selected?.ram)))
                     .font(.system(size: 12, weight: .medium)).monospacedDigit()
@@ -794,16 +868,16 @@ struct AIActivityHistory {
             .accessibilityValue(inspection)
             .accessibilityHint(openStatistics == nil ? systemHelp : tr("눌러서 사용 기록 열기"))
             .accessibilityAction(named: Text(tr("사용 기록 열기"))) { openStatistics?() }
-            if let expanded = cursor.expandedCategory {
-                categoryDetails(expanded).monitorEntrance().id(expanded)
+            VStack(spacing: 0) {
+                RAMDetailDrawer(selection: cursor.expandedCategory, rows: categoryDetails)
+                HStack(spacing: 5) {
+                    Image(systemName: selected?.work.first?.kind.symbol ?? "moon.zzz")
+                    Text(detail).lineLimit(1).truncationMode(.middle)
+                }
+                .font(.system(size: 11)).foregroundStyle(MonitorPalette.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .help(inspection)
             }
-            HStack(spacing: 5) {
-                Image(systemName: selected?.work.first?.kind.symbol ?? "moon.zzz")
-                Text(detail).lineLimit(1).truncationMode(.middle)
-            }
-            .font(.system(size: 11)).foregroundStyle(MonitorPalette.secondary)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .help(inspection)
         }
         .accessibilityElement(children: .contain)
     }

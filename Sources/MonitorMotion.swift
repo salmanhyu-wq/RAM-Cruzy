@@ -3,8 +3,10 @@ import SwiftUI
 // Use the property wrapper even on command-line SDKs without the State macro plugin.
 private typealias MotionFlag = SwiftUI.State<Bool>
 
-// Keep animations local. Live readings must never animate the window's size or a pending action.
+// Only user-initiated disclosures should animate the panel height.
 enum MonitorMotion {
+    static let unfold = Animation.timingCurve(0.32, 0.10, 0.28, 1, duration: 0.42)
+    static let fold = Animation.easeInOut(duration: 0.32)
     static let feedback = Animation.easeOut(duration: 0.14)
     static let selection = Animation.smooth(duration: 0.26)
     static let reading = Animation.easeInOut(duration: 0.32)
