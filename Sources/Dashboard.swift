@@ -1432,6 +1432,8 @@ private final class DashboardNavigation: ObservableObject {
 struct Dashboard: View {
     @ObservedObject var model: DashboardModel
     @StateObject private var navigation = DashboardNavigation()
+    @Namespace private var highlight
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var onlyIdle: Bool { navigation.onlyIdle }
 
     var body: some View {
@@ -1442,7 +1444,7 @@ struct Dashboard: View {
                 header
                 Rectangle().fill(MonitorPalette.line).frame(height: 1)
                 if model.screen == .settings {
-                    settings
+                    settings.monitorEntrance()
                 } else {
                     if model.screen == .library {
                         ModelServerDropTargets(model: model).padding(.horizontal, 20).padding(.vertical, 10)
@@ -1465,7 +1467,9 @@ struct Dashboard: View {
                         .frame(maxWidth: 1080, alignment: .leading)
                         .padding(20)
                         .frame(maxWidth: .infinity)
-                    }.id(model.screen)
+                    }
+                    .monitorEntrance()
+                    .id(model.screen)
                 }
                 if !model.notice.isEmpty {
                     Divider()
@@ -1477,6 +1481,7 @@ struct Dashboard: View {
                             .labelStyle(.iconOnly).buttonStyle(.borderless)
                     }.font(.system(size: 13)).padding(.horizontal, 20).padding(.vertical, 10)
                         .background(MonitorPalette.surface)
+                        .monitorEntrance()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1518,6 +1523,11 @@ struct Dashboard: View {
         }
         .padding(10).padding(.top, 4)
         .frame(width: 184)
+        .background {
+            SidebarHighlight()
+                .matchedGeometryEffect(id: model.screen, in: highlight, isSource: false)
+                .animation(reduceMotion ? nil : MonitorMotion.selection, value: model.screen)
+        }
         .background(MonitorPalette.sidebar)
         .accessibilityIdentifier("dashboard-navigation")
     }
@@ -1543,11 +1553,10 @@ struct Dashboard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 9)
             .frame(minHeight: 33)
-            .background(selected ? MonitorPalette.surface : .clear,
-                        in: RoundedRectangle(cornerRadius: 7))
+            .matchedGeometryEffect(id: screen, in: highlight)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MonitorTileStyle(radius: 7))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -1714,6 +1723,7 @@ struct Dashboard: View {
                 ForEach(values.indices, id: \.self) { index in
                     let value = values[index]
                     value.1.frame(width: geometry.size.width * Double(value.0) / scale)
+                        .animation(reduceMotion ? nil : MonitorMotion.reading, value: value.0)
                 }
                 Spacer(minLength: 0)
             }.background(.primary.opacity(0.09)).clipShape(Capsule())

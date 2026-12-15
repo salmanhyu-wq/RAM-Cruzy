@@ -45,6 +45,7 @@ struct HubTraffic: Equatable {
                     Image(systemName: job.bypassed ? "minus.circle" : job.estimated ? "waveform" : "checkmark.shield.fill")
                         .foregroundStyle(job.bypassed ? Color.secondary : job.estimated ? Color.orange : Color.mint)
                         .frame(width: 18)
+                        .monitorEntrance()
                     VStack(alignment: .leading, spacing: 3) {
                         Text(job.title).fontWeight(.medium).lineLimit(2)
                         Text(job.bypassed ? tr("이번 작업은 대기에서 제외") : job.reason)
@@ -121,9 +122,9 @@ struct HubTraffic: Equatable {
     }
 
     @ViewBuilder private func counters(_ counts: HubTraffic) -> some View {
-        Text(tr("접수 \(counts.received)개"))
-        Text(tr("중계 중 \(counts.active)개"))
-        Text(tr("램 대기 \(counts.holding)개"))
+        Text(tr("접수 \(counts.received)개")).monitorNumber(counts.received)
+        Text(tr("중계 중 \(counts.active)개")).monitorNumber(counts.active)
+        Text(tr("램 대기 \(counts.holding)개")).monitorNumber(counts.holding)
         Text(tr("재시도 \(counts.retried)개 · 성공 \(counts.recovered)개"))
     }
 }

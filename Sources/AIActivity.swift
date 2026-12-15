@@ -492,6 +492,7 @@ struct AIActivityHistory {
     var modelReleasePrompt: ((ServerReading) -> Confirmation?)?
     var confirm: ((Confirmation) -> Void)?
     @StateObject private var cursor = AIActivityCursor()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let gutter: CGFloat = 31
     private let plotTrailing: CGFloat = 4
     private var plotHeight: CGFloat { compact ? 99 : 112 }
@@ -560,7 +561,9 @@ struct AIActivityHistory {
                         .font(.system(size: 10, weight: .semibold)).foregroundStyle(category.color)
                     Text(category.title).font(.system(size: 12, weight: .semibold))
                     Spacer(minLength: 0)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    Image(systemName: "chevron.down")
+                        .rotationEffect(.degrees(expanded ? -180 : 0))
+                        .animation(reduceMotion ? nil : MonitorMotion.selection, value: expanded)
                         .font(.system(size: 7, weight: .semibold)).foregroundStyle(MonitorPalette.secondary)
                 }
                 Text(ram(category.bytes(in: selected?.ram)))
@@ -572,10 +575,16 @@ struct AIActivityHistory {
             .padding(.horizontal, 6).padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(MonitorPalette.surface, in: RoundedRectangle(cornerRadius: 6))
-            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(expanded ? category.color : MonitorPalette.line) }
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(category.color.opacity(expanded ? 0.08 : 0))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(expanded ? category.color : MonitorPalette.line))
+                    .animation(reduceMotion ? nil : MonitorMotion.selection, value: expanded)
+                    .allowsHitTesting(false)
+            }
             .contentShape(RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MonitorTileStyle(tint: category.color))
         .accessibilityLabel(category.title)
         .accessibilityValue(ram(category.bytes(in: selected?.ram)))
         .accessibilityHint(expanded ? tr("세부 목록 접기") : tr("세부 목록 펼치기"))
@@ -786,7 +795,7 @@ struct AIActivityHistory {
             .accessibilityHint(openStatistics == nil ? systemHelp : tr("눌러서 사용 기록 열기"))
             .accessibilityAction(named: Text(tr("사용 기록 열기"))) { openStatistics?() }
             if let expanded = cursor.expandedCategory {
-                categoryDetails(expanded)
+                categoryDetails(expanded).monitorEntrance().id(expanded)
             }
             HStack(spacing: 5) {
                 Image(systemName: selected?.work.first?.kind.symbol ?? "moon.zzz")

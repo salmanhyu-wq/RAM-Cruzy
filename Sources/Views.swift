@@ -24,8 +24,6 @@ enum MonitorPalette {
 
 struct MonitorButtonStyle: ButtonStyle {
     var prominent = false
-    @Environment(\.isEnabled) private var isEnabled
-
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: prominent ? 13 : 12, weight: .semibold))
@@ -37,7 +35,7 @@ struct MonitorButtonStyle: ButtonStyle {
             .overlay {
                 if !prominent { RoundedRectangle(cornerRadius: 6).strokeBorder(MonitorPalette.line) }
             }
-            .opacity(isEnabled ? (configuration.isPressed ? 0.74 : 1) : 0.42)
+            .modifier(MonitorFeedback(pressed: configuration.isPressed, tint: prominent ? .white : MonitorPalette.accent))
             .contentShape(RoundedRectangle(cornerRadius: 6))
     }
 }
@@ -55,11 +53,13 @@ struct MemoryReadout: View {
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text(memory == nil ? "—" : String(percent))
                         .font(.system(size: 37, weight: .semibold)).tracking(-1.5)
+                        .monitorNumber(percent)
                     if memory != nil { Text("%").font(.system(size: 17, weight: .semibold)) }
                 }
                 .foregroundStyle(MonitorPalette.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                MemoryLevel(fraction: fraction, pressure: pressure).padding(.top, 3).padding(.trailing, 10)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(tr("램 사용률"))
@@ -219,6 +219,7 @@ func memoryStatusText(_ value: Int32?) -> String {
                     }
             }
             .scrollIndicators(.never, axes: .vertical)
+            .monitorEntrance()
             .id(pending?.id)
             .id(panelState.servers)
             .frame(height: min(panelState.contentHeight ?? maximumBodyHeight, maximumBodyHeight))
@@ -297,6 +298,7 @@ func memoryStatusText(_ value: Int32?) -> String {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
                         .background(MonitorPalette.surface, in: RoundedRectangle(cornerRadius: 7))
+                        .monitorEntrance()
                 }
                 if !entries.isEmpty || !other.isEmpty || !standalone.isEmpty {
                     occupiedList(entries: entries, other: other, standalone: standalone, activeCount: activeCount)
@@ -347,7 +349,7 @@ func memoryStatusText(_ value: Int32?) -> String {
                 .frame(width: 30, height: 28)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(MonitorTileStyle())
         .accessibilityLabel(title)
         .help(title)
     }
