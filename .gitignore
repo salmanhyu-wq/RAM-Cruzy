@@ -13,3 +13,4 @@ __pycache__/
 *.log
 history-v1.json
 model-inventory-v1.json
+.venv/

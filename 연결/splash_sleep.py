@@ -137,6 +137,28 @@ class SplashSleep:
         self.marker.unlink(missing_ok=True)
         self.saved = None
 
+    def configured_model(self):
+        args = plistlib.loads(self.job.read_bytes())['ProgramArguments']
+        return args[args.index('--model') + 1]
+
+    def request_block(self, model=None, *, generation=False):
+        if self.saved is None:
+            return None
+        status = self.saved['status']
+        empty = status.get('empty')
+        # Older reset markers also set paused; a stop after reset is marked separately.
+        if not generation and (status.get('manual_stop') or (status.get('paused') and not empty)):
+            return 'Splash server is turned off. Turn it on in RAM Cruji.'
+        if empty and isinstance(model, str) and model:
+            try:
+                if model == self.configured_model():
+                    return None
+            except (OSError, ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException):
+                pass
+        if empty:
+            return 'Splash is ready. Select a model before sending requests.'
+        return None
+
     async def sleep(self, client, video_port, busy, paused=False):
         async with self.lock:
             if not self.supported() or busy():
@@ -145,6 +167,8 @@ class SplashSleep:
                 if paused:
                     updated = copy.deepcopy(self.saved)
                     updated['status']['paused'] = True
+                    if updated['status'].get('empty'):
+                        updated['status']['manual_stop'] = True
                     self.persist(updated)
                     return True
                 return False
@@ -164,16 +188,15 @@ class SplashSleep:
                 self.clear()
             return False
 
-    async def wake(self, client, explicit=False):
+    async def wake(self, client, explicit=False, requested_model=None, *, generation=False):
         async with self.lock:
-            if self.saved is not None and self.saved['status'].get('paused') and not explicit:
+            if not explicit and self.request_block(requested_model, generation=generation):
                 return False
             if not self.supported():
                 return False
             expected = None
             try:
-                args = plistlib.loads(self.job.read_bytes())['ProgramArguments']
-                expected = args[args.index('--model') + 1]
+                expected = self.configured_model()
                 if await self.start_engine(client, expected, 90):
                     self.clear()
                     if self.failed_model == expected:
@@ -198,7 +221,7 @@ class SplashSleep:
                 return False
             if not await self.stop_engine():
                 return False
-            # Keep the gateway listening; only an explicit model selection can wake the engine.
+            # A generation request can select the configured model by its exact ID.
             self.persist({'upstream': self.upstream, 'status': {
                 'instance': {'id': 'splash-empty'}, 'ready': True, 'empty': True, 'paused': True,
                 'active_requests': [], 'weights': {'released': True}, 'memory_actual': {'current_bytes': 0},

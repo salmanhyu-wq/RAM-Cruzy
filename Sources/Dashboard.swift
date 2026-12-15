@@ -122,7 +122,10 @@ extension MemoryReading {
     private var boostTracking: GPUBoostTracking?
     private var boostRestoring = false
     @Published var memoryFitEnabled: Bool {
-        didSet { preferences?.set(memoryFitEnabled, forKey: "memoryFitEnabled") }
+        didSet {
+            preferences?.set(memoryFitEnabled, forKey: "memoryFitEnabled")
+            updatePermit()
+        }
     }
     @Published private(set) var fitApps: [String: String] {
         didSet { preferences?.set(fitApps, forKey: "memoryFitApps") }
@@ -135,6 +138,38 @@ extension MemoryReading {
     @Published private(set) var fitBoostArmed = false
     @Published private(set) var fitBoostPreparing = false
     private let fitHTTP = LocalHTTP()
+    private var outsideMonitor = OutsideWorkMonitor()
+    private let permit = LocalWorkPermit()
+    private var runningRoutes = Set<String>()
+    private var protectedRoutes = Set<String>()
+    @Published private(set) var outsideJobs = [OutsideJob]()
+    @Published private(set) var waitingForRAM = 0
+    @Published private(set) var externalLeaseActive = false
+    @Published private(set) var coordinatorReady = false
+    var videoBusy: Bool { outsideMonitor.holding || externalLeaseActive }
+    var outsidePacing: Bool { memoryFitEnabled && coordinatorReady && hubReady }
+
+    private func updatePermit() {
+        guard preferences != nil else { return }
+        permit.update(busy: memoryFitEnabled && outsideMonitor.holding, port: Provider.splash.port)
+    }
+
+    func toggleOutsideBypass(_ id: String) {
+        outsideMonitor.toggleBypass(id)
+        outsideJobs = outsideMonitor.jobs
+        updatePermit()
+    }
+
+    func observeMemoryUse() {
+        // Only exclude processes whose requests are already counted by the relay.
+        let managed = Set(listenerCache.compactMap { provider, endpoint in
+            runningRoutes.contains(provider.rawValue) ? endpoint.pid : nil
+        })
+        outsideMonitor.observe(memory, servers: servers, managed: managed, routed: runningRoutes)
+        if outsideJobs != outsideMonitor.jobs { outsideJobs = outsideMonitor.jobs }
+        updatePermit()
+    }
+
     private var fitHandling = false
     private var fitPreparedBoost: (connection: GPUBoostConnection, limit: Int, expires: Date)?
     @Published var languagePreference: AppLanguagePreference {
@@ -228,7 +263,7 @@ extension MemoryReading {
         Task { await captureMacValue() }
         while !Task.isCancelled {
             await refresh()
-            let active = servers.contains { [.working, .loading].contains($0.activity) }
+            let active = videoBusy || waitingForRAM > 0 || servers.contains { [.working, .loading].contains($0.activity) }
             try? await Task.sleep(for: .seconds(active ? 1 : 3))
         }
     }
@@ -309,6 +344,7 @@ extension MemoryReading {
             listenerCache[reading.id]?.pid.flatMap { names[$0] == nil ? nil : (reading.id, $0) }
         })
         sampleAIActivity(current, listenerPIDs: activityPIDs)
+        observeMemoryUse()
         await syncMemoryFit()
         if let memory { record(memory: memory, servers: current) }
     }
@@ -765,7 +801,7 @@ extension MemoryReading {
         notice = tr("\(provider.title) 연결 주소를 복사했어요.")
     }
 
-    private func syncMemoryFit(result: [String: Any]? = nil) async {
+    func syncMemoryFit(result: [String: Any]? = nil) async {
         if let ready = fitPreparedBoost,
            !memoryFitEnabled || ready.expires <= .now || !ready.connection.keepPrepared() {
             cancelFitBoost()
@@ -773,11 +809,21 @@ extension MemoryReading {
         var body: [String: Any] = [
             "enabled": memoryFitEnabled, "critical": displayPressure == 4, "warning": displayPressure == 2,
             "ready": fitCanClaim,
+            "coordination_version": 1, "video_busy": memoryFitEnabled && outsideMonitor.holding,
+            "comfy_busy": servers.contains { $0.id == .comfy && [.working, .loading, .queued].contains($0.activity) },
+            "comfy_empty": servers.contains { $0.id == .comfy && $0.activity == .idle &&
+                $0.problem == nil && !$0.upstreamUnavailable && !$0.transitioning },
+            "free_bytes": memory.map { $0.total - min($0.total, $0.used) } ?? 0,
             "ports": Dictionary(uniqueKeysWithValues: Provider.allCases.filter { $0 != .splash }.map { ($0.rawValue, $0.port) })
         ]
         body["result"] = result
         guard let state = await fitCall("/gate/fit", body), let held = state["held"] as? [[String: Any]] else {
             if fitConnected { fitConnected = false }
+            coordinatorReady = false
+            externalLeaseActive = false
+            waitingForRAM = 0
+            runningRoutes.removeAll()
+            protectedRoutes.removeAll()
             if hubReady { hubReady = false }
             if fitComfyPort != nil { fitComfyPort = nil }
             return
@@ -786,6 +832,16 @@ extension MemoryReading {
         let ready = state["enabled"] as? Bool == true
         if hubReady != ready { hubReady = ready }
         let routes = state["routes"] as? [String: [String: Int]] ?? [:]
+        runningRoutes = Set(routes.compactMap { key, item in
+            (item["active"] ?? 0) > 0 || (item["holding"] ?? 0) > 0 ? key : nil
+        })
+        protectedRoutes = Set(state["protected_routes"] as? [String] ?? [])
+        let waiting = state["coordination_waiting"] as? Int ?? 0
+        if waitingForRAM != waiting { waitingForRAM = waiting }
+        let connected = state["coordination_enabled"] as? Bool == true && state["coordination_version"] as? Int == 1
+        if coordinatorReady != connected { coordinatorReady = connected }
+        let busy = !(state["external_leases"] as? [[String: Any]] ?? []).isEmpty
+        if externalLeaseActive != busy { externalLeaseActive = busy }
         let traffic = Dictionary(uniqueKeysWithValues: Provider.allCases.compactMap { provider in
             routes[provider.rawValue].map { (provider, HubTraffic($0)) }
         })
@@ -793,6 +849,13 @@ extension MemoryReading {
         let comfyPort = state["comfy_port"] as? Int
         if fitComfyPort != comfyPort { fitComfyPort = comfyPort }
         if let claim = state["claim"] as? [String: Any], let id = claim["id"] as? String,
+           claim["provider"] as? String == "external", claim["reason"] as? String == "lease",
+           claim["port"] as? Int == Provider.splash.port, fitCanClaim {
+            fitHandling = true
+            runningAction = true
+            fitStatus = tr("외부 작업 준비 중")
+            Task { await prepareExternalJob(id: id) }
+        } else if let claim = state["claim"] as? [String: Any], let id = claim["id"] as? String,
            let name = claim["provider"] as? String, let provider = Provider(rawValue: name),
            let port = claim["port"] as? Int, fitCanClaim {
             fitHandling = true
@@ -805,6 +868,33 @@ extension MemoryReading {
             let status = held.isEmpty ? "" : tr("비집고 넣기 · \(held.count)개 기다리는 중")
             if fitStatus != status { fitStatus = status }
         }
+    }
+
+    // An external lease can request idle model memory. Never quit applications,
+    // interrupt a generation or change the GPU memory limit for this request.
+    private func reserveForExternal(_ id: String, source: Provider) async -> Bool {
+        guard !outsideMonitor.holding else { return false }
+        return await fitReservation(id, from: source)
+    }
+
+    private func prepareExternalJob(id: String) async {
+        defer { fitHandling = false; runningAction = false; fitStatus = "" }
+        var changed = false
+        let deadline = ContinuousClock.now + .seconds(20)
+        for server in servers.sorted(by: { ($0.bytes ?? 0) > ($1.bytes ?? 0) }) {
+            guard !outsideMonitor.holding, memoryFitEnabled, ContinuousClock.now < deadline else { break }
+            guard server.activity == .idle, server.problem == nil, !server.transitioning,
+                  !server.upstreamUnavailable, !server.paused, serverProblems[server.id] == nil,
+                  !protectedRoutes.contains(server.id.rawValue), boostTracking?.target.provider != server.id,
+                  server.jobs.allSatisfy({ $0.activity == .idle }) else { continue }
+            guard let row = server.models.first(where: { $0.canReleaseWhenIdle }),
+                  let action = row.control, await fitReservation(id, from: server.id) else { continue }
+            let done = try? await providers.perform(action, bulk: true, requireEffect: true) { [weak self] in
+                await self?.reserveForExternal(id, source: server.id) == true
+            }
+            if done != nil { changed = true; break }
+        }
+        await syncMemoryFit(result: ["id": id, "changed": changed])
     }
 
     private func fitReservation(_ id: String, from: Provider? = nil) async -> Bool {
@@ -925,12 +1015,12 @@ extension MemoryReading {
     }
 
     private var automaticSubmissionAllowed: Bool {
-        autoRecoveryEnabled && confirmation == nil && quickConfirmations.isEmpty && !boostPlanShown
+        autoRecoveryEnabled && !videoBusy && confirmation == nil && quickConfirmations.isEmpty && !boostPlanShown
     }
 
     private var automaticBulkTargets: [WorkRow] {
         bulkTargets.filter { row in
-            guard case let .release(provider, _, _) = row.control, serverProblems[provider] == nil else { return false }
+            guard case let .release(provider, _, _) = row.control, !protectedRoutes.contains(provider.rawValue), serverProblems[provider] == nil else { return false }
             guard let target = boostTracking?.target, provider == target.provider else { return true }
             if provider == .splash { return row.title != target.modelID }
             return row.id != target.modelID
@@ -1080,8 +1170,7 @@ extension MemoryReading {
 
     private var serverAppPIDs: Set<pid_t> {
         var protected = Set<pid_t>()
-        for entry in listenerCache.values {
-            guard var pid = entry.pid else { continue }
+        for var pid in listenerCache.values.compactMap(\.pid) + outsideJobs.compactMap(\.pid) {
             while pid > 1, protected.insert(pid).inserted {
                 var info = proc_bsdinfo()
                 let size = Int32(MemoryLayout<proc_bsdinfo>.size)

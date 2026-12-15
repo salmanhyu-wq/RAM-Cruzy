@@ -274,6 +274,17 @@ func memoryStatusText(_ value: Int32?) -> String {
                         }
                 }
                 quickAction(idleCount: idleCount)
+                if model.videoBusy || model.waitingForRAM > 0 {
+                    HStack {
+                        Label(model.outsideJobs.first(where: { !$0.bypassed })?.title ?? tr("외부 작업"),
+                              systemImage: "waveform.path.ecg")
+                            .lineLimit(1)
+                        Spacer()
+                        if model.waitingForRAM > 0 {
+                            Text(tr("대기 중 · \(model.waitingForRAM)")).foregroundStyle(.orange)
+                        }
+                    }.font(.callout)
+                }
                 if model.memoryFitEnabled && !model.fitStatus.isEmpty {
                     Label(model.fitStatus, systemImage: "hourglass").font(.callout)
                 }

@@ -190,6 +190,44 @@ async def run():
         assert (await waiting)[0] == 503 and len(calls['disabled']) == 1
         assert not (await update())['held']
 
+        # Model discovery must leave a stopped backend asleep. Two submissions share one start.
+        for provider in ('mlxServe', 'lmStudio', 'mlxStudio', 'comfy'):
+            sock = stack.enter_context(socket.socket())
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+            ports[provider] = port
+            await update(wake_providers=[provider])
+            prefix = comfy if provider == 'comfy' else base + '/fit/' + provider
+            async with client.get(prefix + ('/system_stats' if provider == 'comfy' else '/v1/models')) as response:
+                assert response.status == 503
+            assert not (await update())['server_wake_claims']
+            route = '/prompt' if provider == 'comfy' else '/v1/chat/completions'
+            requests = [asyncio.create_task(post(prefix + route, {'model': 'wake-test'})) for _ in range(2)]
+            async with asyncio.timeout(3):
+                while not (claims := (await update())['server_wake_claims']):
+                    await asyncio.sleep(.01)
+            assert len(claims) == 1 and claims[0]['port'] == port and claims[0]['provider'] == provider
+            if provider == 'lmStudio':
+                await update(server_wake_result={'id': claims[0]['id'], 'ready': False})
+                failures = await asyncio.gather(*requests)
+                assert all(status == 503 and body['error']['code'] == 'server_wake_failed'
+                           for status, body, _ in failures)
+                assert not (await update())['server_wake_claims']
+                requests = [asyncio.create_task(post(prefix + route, {'model': 'wake-test'})) for _ in range(2)]
+                async with asyncio.timeout(3):
+                    while not (claims := (await update())['server_wake_claims']):
+                        await asyncio.sleep(.01)
+            backend = web.Application()
+            delivered = []
+            async def complete(request):
+                delivered.append(await request.json())
+                return web.json_response({'ok': True})
+            backend.router.add_post(route, complete)
+            sock.listen()
+            await serve(backend, stack, sock)
+            await update(server_wake_result={'id': claims[0]['id'], 'ready': True})
+            assert [status for status, _, _ in await asyncio.gather(*requests)] == [200, 200]
+            assert len(delivered) == 2 and not (await update())['server_wake_claims']
     print('비집고 넣기 확인: 서버 5종, 한 번 재시도, 실패 응답 유지, 실행 중 보호, ComfyUI 접수·화면·진행 표시')
 
 

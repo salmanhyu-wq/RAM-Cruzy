@@ -17,6 +17,57 @@ struct HubTraffic: Equatable {
     }
 }
 
+@MainActor struct OutsideWorkCard: View {
+    @ObservedObject var model: DashboardModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(tr("외부 작업"), systemImage: "waveform.path.ecg").font(.headline)
+                Spacer()
+                if model.waitingForRAM > 0 {
+                    Label(tr("대기 중 · \(model.waitingForRAM)"), systemImage: "hourglass")
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(model.outsidePacing ? tr("자동 대기 켜짐") : tr("감지만 켜짐"))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if model.externalLeaseActive {
+                Label(tr("통행증을 받은 작업이 진행 중입니다"), systemImage: "checkmark.shield")
+                    .foregroundStyle(.mint)
+            }
+            if model.outsideJobs.isEmpty && !model.externalLeaseActive {
+                Text(tr("감지된 외부 작업이 없습니다")).foregroundStyle(.secondary)
+            }
+            ForEach(model.outsideJobs) { job in
+                HStack(spacing: 10) {
+                    Image(systemName: job.bypassed ? "minus.circle" : job.estimated ? "waveform" : "checkmark.shield.fill")
+                        .foregroundStyle(job.bypassed ? Color.secondary : job.estimated ? Color.orange : Color.mint)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(job.title).fontWeight(.medium).lineLimit(2)
+                        Text(job.bypassed ? tr("이번 작업은 대기에서 제외") : job.reason)
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if let bytes = job.bytes, bytes > 0 { Text(ram(bytes)).monospacedDigit() }
+                    if job.estimated && (model.outsidePacing || job.bypassed) {
+                        Button(job.bypassed ? tr("다시 보호") : tr("이번 대기 풀기")) {
+                            model.toggleOutsideBypass(job.id)
+                        }
+                        .help(tr("이 추정만 바꿉니다. 실행 중인 작업은 계속됩니다."))
+                    }
+                }.padding(10).background(.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if model.outsidePacing && model.videoBusy {
+                Text(tr("연결된 다음 작업은 차례가 올 때까지 기다립니다."))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }.padding(14).background(MonitorSurface())
+    }
+}
+
 @MainActor struct HubScreen: View {
     @ObservedObject var model: DashboardModel
 
@@ -33,6 +84,7 @@ struct HubTraffic: Equatable {
             if !model.fitStatus.isEmpty {
                 Label(model.fitStatus, systemImage: "hourglass").foregroundStyle(.orange)
             }
+            OutsideWorkCard(model: model)
             ForEach(Provider.allCases) { provider in row(provider) }
         }
     }

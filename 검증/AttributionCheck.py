@@ -8,6 +8,12 @@ import tempfile
 import time
 from unittest.mock import patch
 
+# The optional Hermes plugin only needs a fixture profile in these tests.
+from types import ModuleType
+profile_stub = ModuleType("hermes_constants")
+profile_stub.get_hermes_home = lambda: Path.home() / ".hermes"
+sys.modules["hermes_constants"] = profile_stub
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "연결"))
 from request_identity import match_request, text_content

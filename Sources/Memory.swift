@@ -14,6 +14,15 @@ struct ProcessMemory: Identifiable, Sendable {
     var mappedWiredBytes: UInt64 = 0
     var modelHint: String? = nil
 
+    var outsideCommand: OutsideCommand? = nil
+    var waitingForPermit = false
+    var neuralBytes: UInt64 = 0
+    var newlyStarted = false
+    var ownedByUser = true
+    var parentID: Int32 = 0
+    var diskRead: UInt64 = 0
+    var executableName: String { executablePath.map { ($0 as NSString).lastPathComponent.lowercased() } ?? "" }
+
     static func isStandaloneCLIModelEngine(_ executablePath: String?) -> Bool {
         guard let path = executablePath else { return false }
         let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
@@ -269,12 +278,20 @@ enum MacMemory {
         var pids = [Int32](repeating: 0, count: capacity)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
         var path = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let permitFolder = LocalWorkPermit.folder(Provider.splash.port)
+        let currentTick = mach_absolute_time()
+        let uid = getuid()
         return pids.prefix(max(0, min(capacity, Int(count)))).compactMap { pid in
             guard pid > 0 else { return nil }
-            var usage = rusage_info_v4()
+            var usage = rusage_info_v6()
             let result = withUnsafeMutablePointer(to: &usage) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
-                    proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+                    // V4 is the common prefix. Older kernels may not expose neural memory.
+                    let result = proc_pid_rusage(pid, RUSAGE_INFO_V6, $0)
+                    if result != 0 && errno == EINVAL {
+                        return proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+                    }
+                    return result
                 }
             }
             guard result == 0, usage.ri_phys_footprint > 0 else { return nil }
@@ -284,7 +301,7 @@ enum MacMemory {
             let executablePath = length > 0
                 ? String(decoding: path.prefix(Int(length)).prefix(while: { $0 != 0 }), as: UTF8.self)
                 : launchExecutablePath(pid)
-            let executable = executablePath.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let executable = executablePath.map { ($0 as NSString).lastPathComponent }
             let app = apps[pid]
             let isMappedEngine = ProcessMemory.isMappedModelEngine(executablePath)
             let mappedExtra = isMappedEngine &&
@@ -294,13 +311,30 @@ enum MacMemory {
             let modelHint = isMappedEngine && ProcessMemory.isStandaloneCLIModelEngine(executablePath)
                 ? processArguments(pid).flatMap(ProcessMemory.standaloneModelHint)
                 : nil
-            return ProcessMemory(id: pid, title: app?.name ?? executable ?? tr("프로세스 \(pid)"),
+            var process = ProcessMemory(id: pid, title: app?.name ?? executable ?? tr("프로세스 \(pid)"),
                                  bytes: effectiveBytes, appID: app?.id, executablePath: executablePath,
                                  cpuTime: Double(usage.ri_user_time + usage.ri_system_time) * secondsPerCPUTick,
                                  startedAt: usage.ri_proc_start_abstime,
                                  residentBytes: usage.ri_resident_size,
-                                 mappedWiredBytes: mappedExtra,
-                                 modelHint: modelHint)
+                                 mappedWiredBytes: mappedExtra, modelHint: modelHint)
+            process.neuralBytes = usage.ri_neural_footprint
+            if process.startedAt > 0 && process.startedAt <= currentTick {
+                process.newlyStarted = Double(currentTick - process.startedAt) * secondsPerCPUTick <= 5
+            }
+            process.diskRead = usage.ri_diskio_bytesread
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
+                process.parentID = Int32(info.pbi_ppid)
+                process.ownedByUser = info.pbi_uid == uid
+            } else { process.ownedByUser = false }
+            process.outsideCommand = OutsideCommand.detect(process.executableName) { processArguments(pid) ?? [] }
+            if (process.outsideCommand != nil || process.bytes >= 1 << 30 || process.neuralBytes > 0),
+               LocalWorkPermit.waiting(pid, in: permitFolder) {
+                process.outsideCommand = nil
+                process.waitingForPermit = true
+            }
+            return process
         }.sorted { $0.bytes > $1.bytes }
     }
 }

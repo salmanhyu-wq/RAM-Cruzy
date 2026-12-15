@@ -1,5 +1,7 @@
 """Resolve only exact, recent Hermes message matches. No prompts are retained."""
+from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -22,10 +24,20 @@ def text_content(value):
     return ""
 
 
+def _office_profiles_root(base):
+    configured = os.environ.get("AIRAM_HERMES_OFFICE_PROFILES", "").strip()
+    if configured:
+        return Path(os.path.expanduser(configured))
+    return base / "office-runtime/profiles"
+
+
 def homes(base):
     yield "default", "profiles", base
-    for scope, folder in (("profiles", base / "profiles"),
-                          ("office", base / "office-runtime/profiles")):
+    office_root = _office_profiles_root(base)
+    roots = [("profiles", base / "profiles")]
+    if office_root.is_dir():
+        roots.append(("office", office_root))
+    for scope, folder in roots:
         for path in folder.glob("*"):
             if path.name.startswith(".") or not path.is_dir():
                 continue
@@ -57,7 +69,7 @@ def match_request(body, base=None):
             continue
         seen.add(database)
         try:
-            with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.02) as db:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.02)) as db:
                 rows = db.execute("""
                     SELECT s.id, m.content, s.source, s.model FROM messages m
                     JOIN sessions s ON s.id=m.session_id

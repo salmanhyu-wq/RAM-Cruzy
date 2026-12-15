@@ -7,9 +7,16 @@ from pathlib import Path
 import sys
 import tempfile
 import plistlib
+from unittest.mock import patch
 
 from aiohttp import ClientError, ClientSession, web
 
+
+# The optional Hermes plugin only needs a fixture profile in these tests.
+from types import ModuleType
+profile_stub = ModuleType("hermes_constants")
+profile_stub.get_hermes_home = lambda: Path.home() / ".hermes"
+sys.modules["hermes_constants"] = profile_stub
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / '연결'))
@@ -81,6 +88,17 @@ async def run():
         client = await stack.enter_async_context(ClientSession())
         control = {'X-AIRAM-Control': '1'}
 
+        async with client.get(base + '/gate/guide', headers=control) as response:
+            assert response.status == 200 and response.content_type == 'text/markdown'
+            assert 'ram_lease.py' in await response.text()
+        async with client.get(base + '/gate/guide') as response:
+            assert response.status == 403
+        snapshot = await (await client.get(base + '/gate', headers=control)).json()
+        assert snapshot['agent_guide'] == '/gate/guide'
+        assert gate.client_name(type('Request', (), {'headers': {'User-Agent': 'OpenBot/1.0'}})()) == 'OpenBot'
+        assert not gate.Gate().legacy_identity
+        assert gate.Gate(legacy_identity=True).legacy_identity
+
         async def request(role, model, turn):
             headers = {'X-AIRAM-Profile': label('예시 봇'), 'X-AIRAM-Session': label('session-1'),
                        'X-AIRAM-Turn': label(turn), 'X-AIRAM-Scope': label('office'),
@@ -146,6 +164,17 @@ async def run():
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    with tempfile.TemporaryDirectory() as temp, patch('pathlib.Path.home', return_value=Path(temp)):
+        name = 'local.splash.hermes-session-gate'
+        plist = Path(temp) / 'Library/LaunchAgents' / (name + '.plist')
+        assert not gate.profile_sync_enabled()
+        plist.parent.mkdir(parents=True)
+        for path, expected in [('/tmp/other.py', False), (str(Path(gate.__file__).resolve()), True)]:
+            plist.write_bytes(plistlib.dumps({'Label': name, 'ProgramArguments': ['python3','-B','-u',path]}))
+            assert gate.profile_sync_enabled() is expected
+        plist.write_bytes(b'invalid')
+        assert not gate.profile_sync_enabled()
 
     plugin_path = ROOT / '연결/Hermes/ai-ram-manager/__init__.py'
     plugin_spec = importlib.util.spec_from_file_location('airam_plugin', plugin_path)
@@ -256,13 +285,17 @@ async def check_cache():
             async with client.post(base + '/gate/splash/stop', json=payload, headers=headers) as response:
                 assert response.status == 200
             assert not running and TestSplash(gate.UPSTREAM).saved['status']['paused'] is True
-            async with client.post(base + '/v1/chat/completions', json={'model': 'test'}) as response:
-                assert response.status == 503
+            for endpoint in ('/status', '/v1/models', '/ready', '/props'):
+                async with client.get(base + endpoint) as response:
+                    if endpoint == '/ready':
+                        assert response.status == 200 and (await response.json())['auto_wake']
+                    else:
+                        await response.read()
             assert starts == 1 and not running
-            async with client.get(base + '/ready') as response:
-                assert response.status == 503
-            async with client.post(base + '/gate/splash/wake', json={}, headers=headers) as response:
-                assert response.status == 200
+            async def chat_after_stop():
+                async with client.post(base + '/v1/chat/completions', json={'model': 'test'}) as response:
+                    return response.status
+            assert await asyncio.gather(chat_after_stop(), chat_after_stop()) == [200, 200]
             assert running and starts == 2
             TestSplash.home = Path(folder) / 'home'
             model_dir = TestSplash.home / 'Application Support/Splash/local-models/new-model'
@@ -300,15 +333,50 @@ async def check_cache():
                 assert response.status == 200 and (await response.json())['empty']
             async with client.get(base + '/v1/models') as response:
                 assert (await response.json())['data'] == []
-            async with client.post(base + '/v1/chat/completions', json={'model': 'test'}) as response:
-                assert response.status == 503 and not running
+            starts_before = starts
+            for body in ({}, {'model': 'test'}):
+                async with client.post(base + '/user/v1/chat/completions', json=body) as response:
+                    assert response.status == 503 and not running
+            assert starts == starts_before
             async with client.get(base + '/gate', headers=headers) as response:
                 assert (await response.json())['splash_problem'] is None
+
+            async def generate(role):
+                async with client.post(f'{base}/{role}/v1/chat/completions',
+                                       json={'model': 'local/new-model', 'stream': True}) as response:
+                    return response.status
+
+            async def failed_handoff(*args, **kwargs):
+                return False
+
+            with patch.object(manager.fit, 'acquire_heavy_turn', failed_handoff):
+                assert await generate('user') == 503 and not running
+                assert starts == starts_before
+
+            assert await asyncio.gather(generate('user'), generate('bot')) == [200, 200]
+            assert running and starts == starts_before + 1 and not TestSplash.marker.exists()
+            assert TestSplash.job.read_bytes() == original
+
+            async with client.post(base + '/gate/splash/reset', json=payload, headers=headers) as response:
+                assert response.status == 200 and not running
+            async with client.post(base + '/gate/splash/stop', json=payload, headers=headers) as response:
+                assert response.status == 200
+            assert await generate('user') == 200 and running
             async with client.post(base + '/gate/splash/load', json={'path': str(model_dir), 'video_port': video_port}, headers=headers) as response:
                 assert response.status == 200 and running
     print('늦은 서버 종료 대기, 실패 알림, 작업 보호, 빈 서버 초기화, 모델 다시 선택 검증 완료')
 
 
+async def check_without_hermes_sync():
+    async with AsyncExitStack() as stack:
+        with patch.dict(sys.modules, {'setup': None}):
+            port = await serve(gate.make_app(sync_profiles=True), stack)
+        client = await stack.enter_async_context(ClientSession())
+        async with client.get(f'http://127.0.0.1:{port}/gate') as response:
+            assert response.status == 200
+
+
 if __name__ == '__main__':
     asyncio.run(run())
+    asyncio.run(check_without_hermes_sync())
     asyncio.run(check_cache())
